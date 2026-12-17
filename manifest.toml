@@ -1,0 +1,20 @@
+id = "google-calendar"
+version = "0.1.0"
+kinds = ["calendar.events"]
+icon = "calendar-days"
+protocol = "0.3.0"
+requires_provider = "google@0.1.0#06a817e1e7bdbba2ab484c5ee389d51906f2abe294363b12bae87d37c098fa39"
+
+[execution."calendar.events"]
+automatic_retry = false
+requires = ["expressions", "batch", "http", "paged-reads"]
+
+[[credential_bindings]]
+type = "calendar_read"
+kinds = ["calendar.events"]
+required = true
+
+[[credential_bindings]]
+type = "calendar"
+kinds = ["calendar.events"]
+required = true
