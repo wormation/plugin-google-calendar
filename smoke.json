@@ -1,0 +1,56 @@
+{
+  "format": 1,
+  "variables": {},
+  "flows": [
+    {
+      "key": "1f6cfbaa-4e31-42b6-a366-9c2ee9c923ab",
+      "name": "Google Calendar · list events",
+      "credentials": [
+        {
+          "type": "plugin:408a3af093dabd2ba4ca870908134d233b6b4a7edb01bb78d5167ab01a389b97",
+          "name": "Calendar read"
+        }
+      ],
+      "settings": {
+        "tags": [
+          "node-smoke-test"
+        ]
+      },
+      "definition": {
+        "edges": [
+          {
+            "from": "start",
+            "to": "read"
+          }
+        ],
+        "nodes": [
+          {
+            "id": "start",
+            "type": "trigger.start",
+            "position": {
+              "x": 0,
+              "y": 0
+            },
+            "config": {}
+          },
+          {
+            "id": "read",
+            "type": "tenantpkg.google-calendar.calendar.events@0.1.0:1caacd501b77da27c9d8745a96310522230dca83e9a78837200dc8d9a43746dd",
+            "position": {
+              "x": 270,
+              "y": 0
+            },
+            "config": {
+              "calendarId": "primary",
+              "timeMin": "2026-03-29T01:30:00+01:00",
+              "timeMax": "2026-03-29T03:30:00+02:00",
+              "operation": "list",
+              "credential": "rustmation:credential:0",
+              "maxPages": 1
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
