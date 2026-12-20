@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-google-calendar"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -594,9 +594,9 @@ dependencies = [
 
 [[package]]
 name = "wormation-plugin-sdk"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fc3e5d4c481b82286b024c12e89e4e0f04cf33bcbffd58d5fa1b40a1c1dade7"
+checksum = "16a265bbbc198864d4d14c8097acc1b6c9a802fa9a9af5c16725e19b359d6061"
 dependencies = [
  "wit-bindgen",
 ]

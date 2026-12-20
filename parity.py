@@ -1,5 +1,6 @@
 """Replay Calendar requests through a disposable worker after real OAuth checks."""
 import argparse
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -21,6 +22,18 @@ CONFIG = dict(BASE, calendarId="team#work@example.com", operation="list", maxPag
 CREATE = dict(operation="create", calendarId="primary", summary="{{ $json.title }}",
               start="{{ $json.start }}", end="{{ $json.end }}", timeZone="Europe/Berlin")
 UPDATE = dict(operation="update", calendarId="primary", eventId="{{ $json.event }}", location="")
+PREVIOUS_SHA = "7a49961f58709debc7cd1e2b37d1cf1ddd3c408a36d585e80877709aa142386b"
+DEFAULT_BUNDLE = Path("target/google-calendar.wormation-plugin")
+EMPTY = dict(events=[], nextPageToken=None, timeZone=None)
+EVENTS = [
+    dict(id="e1", start=dict(dateTime=ITEM["start"]), summary="Meeting"),
+    dict(id="e2", start=dict(dateTime="2026-03-29T03:00:00+02:00"), summary="Follow-up"),
+]
+PAGE = dict(events=EVENTS, nextPageToken="continue+/=", timeZone="Europe/Berlin")
+CREATED = dict(id=ITEM["event"], etag="revision", summary=ITEM["title"],
+               start=dict(dateTime=ITEM["start"], timeZone="Europe/Berlin"),
+               end=dict(dateTime=ITEM["end"], timeZone="Europe/Berlin"))
+UPDATED = dict(id=ITEM["event"], etag="revision", location="")
 
 
 def deny_retry(call, node, config):
@@ -54,6 +67,96 @@ def denied(call, kind, config):
         assert result["status"] == "failed", result
 
 
+def install_calendar(call, bundle, provider, accounts, marketplace=False):
+    raw = bundle.read_bytes()
+    component = base64.b64decode(json.loads(raw)["component"], validate=True)
+    if bundle == DEFAULT_BUNDLE:
+        assert component == Path("plugin.wasm").read_bytes()
+    digest = hashlib.sha256(component).hexdigest()
+    plugin = api.install(call, bundle, "wormation/plugin-google-calendar" if marketplace else None)
+    kind, = plugin["kinds"]
+    assert kind == f"tenantpkg.google-calendar.calendar.events@{plugin['version']}:{digest}"
+    targets = recipes(plugin)
+    assert plugin["providerPin"] == provider["providerPin"] and len(plugin["credentialRequests"]) == 2
+    print(kind, "bundle SHA-256", hashlib.sha256(raw).hexdigest(), flush=True)
+    activation = dict(package="google-calendar", version=plugin["version"], installation=plugin["installation"],
+                      enabled=True, hosts=HOSTS, approvedTypes=list(targets.values()), acknowledgeUnsigned=True)
+    call("PluginService/SetPluginActivation", **activation)
+    denied(call, kind, dict(BASE, credential=accounts[READ]))
+    candidates = call("PluginService/ListPluginCredentials", package=plugin["package"],
+                      version=plugin["version"])["candidates"]
+    changes = []
+    for scope, account in accounts.items():
+        row, = [c for c in candidates if c["id"] == account]
+        assert row["targetType"] == targets[scope] and not row.get("reason") and not row.get("linked")
+        changes.append(dict(id=account, targetType=targets[scope], revision=row["revision"], grant=True))
+    call("PluginService/SetPluginActivation", **activation, changes=changes)
+    return kind, activation
+
+
+def save_and_reopen(call, flow):
+    saved = call("FlowService/SaveFlow", flow=flow, expectedDraftVersion=flow["draftVersion"])["flow"]
+    reopened = call("FlowService/GetFlow", id=flow["id"])["flow"]
+    assert reopened["draftVersion"] == saved["draftVersion"]
+    return reopened
+
+
+def execute(call, flow, items):
+    run = call("RunService/StartRun", flowId=flow["id"], draft=flow, inputJson=json.dumps(items))["runId"]
+    call("RunService/WatchRun", runId=run)
+    state = call("RunService/GetRun", runId=run)["state"]["run"]
+    assert state["status"] == "succeeded", state.get("error")
+
+    def output(node, port="main"):
+        result = call("RunService/GetNodeData", runId=run, nodeId=node, side="DATA_SIDE_OUTPUT",
+                      sourceNodeId=node, sourcePort=port)
+        assert result["selected"]["port"] == port
+        assert "access-" not in json.dumps(result) and "sentinel" not in json.dumps(result)
+        return json.loads(result["itemsJson"])
+    return output
+
+
+def downstream(call, kind, config, account, *, collect=False):
+    flow = call("FlowService/CreateFlow", name="Calendar expressions")["flow"]
+    start, = flow["nodes"]
+    step = dict(id="calendar", type=kind, configJson=json.dumps(dict(config, credential=account)))
+    if collect:
+        step["settings"] = {"onError": "ON_ERROR_ERROR_OUTPUT"}
+    path = "$json.events[0].id" if config["operation"] == "list" else "$json.id"
+    output = dict(keepOnlySet=True, assignments=[
+        dict(name="event", value="{{ " + path + " }}"),
+        dict(name="source", value="{{ $('" + start["id"] + "').linked().title }}")])
+    flow.update(nodes=[start, step, dict(id="out", type="core.set", configJson=json.dumps(output))],
+                edges=[{"from":start["id"], "to":"calendar"}, {"from":"calendar", "to":"out"}])
+    return save_and_reopen(call, flow)
+
+
+def upgrade(call, pinned, kind, calls):
+    flow = call("FlowService/GetFlow", id=pinned["id"])["flow"]
+    assert flow["nodes"] == pinned["nodes"] and flow["draftVersion"] == pinned["draftVersion"]
+    calls.clear()
+    assert execute(call, flow, [ITEM])("calendar") == [PAGE]
+    original = calls.copy()
+    assert len(original) == 2 and all(method == "GET" for method, _, _ in original)
+    step = next(n for n in flow["nodes"] if n["id"] == "calendar")
+    selection = dict(nodeId="calendar", source=step["type"], target=kind, configJson=step["configJson"])
+    review = call("FlowService/ReviewPluginUpgrade", flow=flow, selection=[selection])
+    assert review["diagnostics"][0]["status"] == "Ready", review["diagnostics"]
+    patch, = review["patch"]
+    step.update(type=patch["target"], configJson=patch.get("configJson") or selection["configJson"])
+    saved = save_and_reopen(call, flow)
+    assert saved["publishedVersion"] == pinned["publishedVersion"]
+    step = next(n for n in saved["nodes"] if n["id"] == "calendar")
+    assert step["type"] == kind and json.loads(step["configJson"]) == json.loads(selection["configJson"])
+    calls.clear()
+    assert execute(call, saved, [ITEM])("calendar") == [PAGE]
+    restored = call("VersionService/RestoreVersion", flowId=flow["id"], version=pinned["publishedVersion"],
+                    expectedDraftVersion=saved["draftVersion"])["flow"]
+    assert restored["nodes"] == pinned["nodes"] and calls == original
+    calls.clear()
+    print("0.1.0 pin, reviewed draft upgrade and rollback passed", flush=True)
+
+
 def check(args):
     oauth = consent.OAuth(TOKEN)
     calls = []
@@ -77,6 +180,8 @@ def check(args):
                 return None, None
             if mode == "missing":
                 return 404, {"message":"access-edit"}
+            if mode == "missing-write-id":
+                return 200, {"iCalUID":"series"}
             if method == "PATCH":
                 assert url.path.endswith("/events/abc_123")
                 if mode == "all-day":
@@ -86,27 +191,38 @@ def check(args):
             return 200, dict(body, id="abc_123", etag="revision")
         assert query["maxResults"] == ["100"] and query["orderBy"] == ["startTime"]
         assert query["singleEvents"] == ["true"] and query["timeMin"] == [ITEM["start"]]
+        assert query["timeMax"] == [ITEM["end"]]
         token = query.get("pageToken", [""])[0]
         n = len(calls)
         if mode == "empty":
+            assert url.path.endswith("/primary/events") and not token
             return 200, {}
+        if mode in ("pages", "cursor"):
+            assert token == [ITEM["cursor"], "next+/="][n-1]
+            return 200, dict(items=[EVENTS[n-1]], nextPageToken="next+/=" if n == 1 else "continue+/=",
+                             timeZone="Europe/Berlin" if n == 1 else "UTC")
         if mode == "expired":
             return 401, {"message":"access-read"}
         if mode == "repeat":
             return 200, {"nextPageToken": token}
         if mode == "bad-id":
             return 200, {"items":[{}]}
+        if mode == "malformed":
+            return 200, b'{"items":'
         if mode == "oversize":
             return 200, b'{}'.ljust(512*1024+1)
-        if mode in ["aggregate", "overflow"]:
-            return 200, dict(items=[dict(id="v", description="x"*420000)],
-                             nextPageToken=str(n) if mode == "overflow" else None)
+        if mode == "result":
+            return 200, dict(items=[dict(id="v", description="x"*350000)], nextPageToken=str(n) if n < 3 else None)
+        if mode == "aggregate":
+            # Input 15 opens the second batch window and exceeds 2 MiB.
+            return 200, dict(items=[dict(id="v", description="x"*132000)])
+        if mode == "overflow":
+            return 200, dict(items=[dict(id="v", description="x"*420000)], nextPageToken=str(n))
         if mode == "ten":
             return 200, dict(items=[dict(id=f"v{n}_{i}") for i in range(100)], nextPageToken=str(n))
         if mode == "too-many":
             return 200, dict(items=[dict(id="vid")]*101)
-        return 200, dict(items=[dict(id=f"e{n}", start=dict(dateTime=ITEM["start"]), summary="Meeting")],
-                         nextPageToken="next+/=" if n == 1 else None, timeZone="Europe/Berlin")
+        raise AssertionError(f"unexpected GET in {mode}")
 
     with api.tenant(respond) as call:
         native, accounts = {}, {}
@@ -126,23 +242,14 @@ def check(args):
             accounts[scope] = call("CredentialService/CreateCredential", type=types[scope], name="Calendar "+role,
                 fields=dict(client_id="fixture", client_secret="sentinel"))["credential"]["id"]
             oauth.authorize(call, accounts[scope], role, AUTH, scope)
-        plugin = api.install(call, args.bundle, "wormation/plugin-google-calendar" if args.marketplace else None)
-        kind, = plugin["kinds"]
-        targets = recipes(plugin)
-        assert plugin["providerPin"] == provider["providerPin"] and len(plugin["credentialRequests"]) == 2
-        print(kind, targets, hashlib.sha256(args.bundle.read_bytes()).hexdigest(), flush=True)
-        activation = dict(package="google-calendar", version=plugin["version"], installation=plugin["installation"],
-                          enabled=True, hosts=HOSTS, approvedTypes=list(targets.values()), acknowledgeUnsigned=True)
-        call("PluginService/SetPluginActivation", **activation)
-        denied(call, kind, dict(BASE, credential=accounts[READ]))
-        candidates = call("PluginService/ListPluginCredentials", package=plugin["package"],
-                          version=plugin["version"])["candidates"]
-        changes = []
-        for scope, account in accounts.items():
-            row, = [c for c in candidates if c["id"] == account]
-            assert row["targetType"] == targets[scope] and not row.get("reason")
-            changes.append(dict(id=account, targetType=targets[scope], revision=row["revision"], grant=True))
-        call("PluginService/SetPluginActivation", **activation, changes=changes)
+        if args.previous:
+            assert hashlib.sha256(args.previous.read_bytes()).hexdigest() == PREVIOUS_SHA
+            old, _ = install_calendar(call, args.previous, provider, accounts)
+            saved = downstream(call, old, CONFIG, accounts[READ])
+            call("VersionService/PublishFlow", flowId=saved["id"], expectedDraftVersion=saved["draftVersion"],
+                 expectedPublishedVersion=saved.get("publishedVersion", "0"))
+            pinned = call("FlowService/GetFlow", id=saved["id"])["flow"]
+        kind, activation = install_calendar(call, args.bundle, provider, accounts, args.marketplace)
         for config in [CREATE, UPDATE]:
             denied(call, kind, dict(config, credential=accounts[READ]))
             for node, who in [(NATIVE, native[EDIT]), (kind, accounts[EDIT])]:
@@ -157,18 +264,43 @@ def check(args):
                 {"id":"read","type":kind,"position":{"x":270,"y":0},
                  "config":dict(BASE, operation="list", credential="rustmation:credential:0", maxPages=1)}
             ]}}]}
-        if args.marketplace:
-            assert json.loads(Path("smoke.json").read_text()) == smoke
+        if args.previous:
+            mode = "pages"
+            upgrade(call, pinned, kind, calls)
+        if args.marketplace or (args.bundle == DEFAULT_BUNDLE and not args.export_smoke):
+            checked_in = json.loads(Path("smoke.json").read_text())
+            if args.migration and hashlib.sha256(args.bundle.read_bytes()).hexdigest() == PREVIOUS_SHA:
+                # The native replacement catalog still targets the original release.
+                checked_in["flows"][0]["definition"]["nodes"][1]["type"] = kind
+            assert checked_in == smoke
         flow_id, = call("VersionService/ImportBundle",bundleJson=json.dumps(smoke))["flowIds"]
         saved = call("FlowService/GetFlow", id=flow_id)["flow"]
         node, = [n for n in saved["nodes"] if n["type"] == kind]
         assert json.loads(node["configJson"])["credential"] == accounts[READ]
+        mode = "empty"
+        assert execute(call, saved, [{}])("read") == [EMPTY]
+        assert len(calls) == 1
+        print("Fixed-window smoke: one GET, one empty calendar item", flush=True)
+        for mode, config, expected, event_id, methods in [
+            ("pages", CONFIG, PAGE, "e1", ["GET", "GET"]),
+            ("create", CREATE, CREATED, ITEM["event"], ["POST"]),
+            ("update", UPDATE, UPDATED, ITEM["event"], ["PATCH"]),
+        ]:
+            calls.clear()
+            flow = downstream(call, kind, config, accounts[READ if mode == "pages" else EDIT])
+            data = execute(call, flow, [ITEM])
+            assert data("calendar") == [expected]
+            assert data("out") == [dict(event=event_id, source=ITEM["title"])]
+            assert [method for method, _, _ in calls] == methods
+        print("Reopened List/Create/Update drafts: exact outputs, expressions and origins passed", flush=True)
         for mode, config, count, error in [
             ("empty", BASE, 1, None), ("pages", CONFIG, 2, None), ("cursor", dict(CONFIG,maxPages=1), 1, None),
             ("ten", dict(BASE,maxPages=10), 10, None), ("repeat", CONFIG, 1, "repeated page token"),
             ("bad-id", BASE, 1, "without a provider ID"), ("too-many", BASE, 1, "requested page size"),
+            ("malformed", BASE, 1, "not valid JSON"), ("missing-write-id", CREATE, 1, "without a provider ID"),
             ("expired", BASE, 1, "rejected the OAuth grant"), ("oversize", BASE, 1, "524288 bytes"),
-            ("aggregate", BASE, 5, "output byte limit"), ("overflow", BASE, 5, "output byte limit"),
+            ("result", BASE, 3, "output byte limit"), ("aggregate", BASE, 16, "output byte limit"),
+            ("overflow", BASE, 5, "output byte limit"),
             ("create", CREATE, 1, None), ("wrong-offset", dict(CREATE,timeZone="UTC"), 0, "offsets must match"),
             ("update", UPDATE, 1, None), ("timed", dict(CREATE, **UPDATE), 1, None),
             ("all-day", dict(UPDATE,start="2026-04-01",end="2026-04-03"), 1, None),
@@ -178,7 +310,7 @@ def check(args):
             pair = []
             for node, who in [(NATIVE, native[scope]), (kind, accounts[scope])]:
                 calls.clear()
-                items = [ITEM]*5 if mode == "aggregate" else [ITEM]
+                items = [ITEM]*16 if mode == "aggregate" else [ITEM]
                 result = api.run(call, node, dict(config, credential=who), items)
                 assert "access-" not in json.dumps(result) and "sentinel" not in json.dumps(result)
                 assert len(calls) == count and result["status"] == ("succeeded" if error is None else "failed"), (
@@ -187,6 +319,9 @@ def check(args):
                     assert error in result.get("error",""), (mode,node,result.get("error"))
                 pair.append((calls.copy(), json.loads(result.get("itemsJson") or "[]")))
             assert pair[0] == pair[1], mode
+            if mode == "all-day":
+                assert pair[1][1] == [dict(UPDATED, start=dict(date="2026-04-01", dateTime=None, timeZone=None),
+                                          end=dict(date="2026-04-03", dateTime=None, timeZone=None))]
             print(mode, count, "requests per implementation", flush=True)
         for node, who in [(NATIVE, native[EDIT]), (kind, accounts[EDIT])]:
             mode = "mixed"
@@ -197,11 +332,30 @@ def check(args):
             assert len(calls) == 2 and len(result["failures"]) == 1
             assert "invalid event summary" in json.dumps(result["failures"])
         calls.clear()
+        flow = downstream(call, kind, CREATE, accounts[EDIT], collect=True)
+        items = [dict(ITEM, title=f"Event {i}", index=i) for i in range(17)]
+        items[1]["title"] = items[16]["title"] = ""
+        data = execute(call, flow, items)
+        titles = [item["title"] for item in items if item["title"]]
+        assert data("calendar") == [dict(CREATED, summary=title) for title in titles]
+        assert data("out") == [dict(event=ITEM["event"], source=title) for title in titles]
+        failures = data("calendar", "error")
+        assert len(failures) == 2
+        for failure, index in zip(failures, (1, 16)):
+            assert failure["item"] == items[index]
+            assert failure["error"].startswith(f"item {index}:") and "invalid event summary" in failure["error"]
+        assert [body["summary"] for _, _, body in calls] == titles
+        calls.clear()
+        stopped = api.run(call, kind, dict(CREATE, credential=accounts[EDIT]), items)
+        assert stopped["status"] == "failed" and "invalid event summary" in stopped["error"]
+        assert len(calls) == 1
+        print("Cross-window origins, collected failures and stop before next write passed", flush=True)
+        calls.clear()
         if args.migration:
             for config, scope in [(CONFIG,READ),(CREATE,EDIT),(UPDATE,EDIT)]:
                 api.migration(call, [(NATIVE,native[scope]),(kind,accounts[scope])], config, activation)
                 assert not calls
-            api.check_second_version(call,args.bundle,activation,flow_id)
+        api.check_second_version(call, args.bundle, activation, flow_id)
         def withdraw():
             consent.activate(call, provider, [], hosts=HOSTS)
         result = api.resume_snapshot(call, kind, dict(BASE,credential=accounts[READ]), [{}], before_resume=withdraw)
@@ -223,7 +377,8 @@ def check(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wormation", type=Path, default=Path("../../wormation"))
-    parser.add_argument("--bundle", type=Path, default=Path("target/google-calendar.wormation-plugin"))
+    parser.add_argument("--bundle", type=Path, default=DEFAULT_BUNDLE)
+    parser.add_argument("--previous", type=Path, help="published 0.1.0 bundle for upgrade and rollback")
     parser.add_argument("--provider", type=Path, default=Path("../credential-provider-google/target/release-0.1.0/google-0.1.0.wormation-plugin"))
     parser.add_argument("--marketplace", action="store_true")
     parser.add_argument("--migration", action="store_true")

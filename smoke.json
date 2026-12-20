@@ -35,7 +35,7 @@
           },
           {
             "id": "read",
-            "type": "tenantpkg.google-calendar.calendar.events@0.1.0:1caacd501b77da27c9d8745a96310522230dca83e9a78837200dc8d9a43746dd",
+            "type": "tenantpkg.google-calendar.calendar.events@0.1.1:dec7fc4b55241ccfb81c1fa65b45b6bfbbbaf84aa91581511dd90bb5c3cac387",
             "position": {
               "x": 270,
               "y": 0

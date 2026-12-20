@@ -471,9 +471,48 @@ mod tests {
     }
 
     #[test]
+    fn event_ids_are_required_even_when_ical_uid_is_present() {
+        assert!(check_event(&json!({"id":"abc_123","iCalUID":"series"})).is_ok());
+        for value in [
+            json!({"iCalUID":"series"}),
+            json!({"id":""}),
+            json!({"id":7}),
+            json!([{"id":"abc_123"}]),
+            Value::Null,
+        ] {
+            assert!(check_event(&value).is_err());
+        }
+    }
+
+    #[test]
+    fn event_times_preserve_local_offsets_and_exclusive_dates() {
+        let start = "2026-03-29T01:30:00+01:00";
+        let end = "2026-03-29T03:30:00+02:00";
+        let zone = "Europe/Berlin";
+        assert_eq!(
+            event_times(start, end, zone).unwrap(),
+            (
+                json!({"dateTime":start,"timeZone":zone}),
+                json!({"dateTime":end,"timeZone":zone})
+            )
+        );
+        assert_eq!(
+            event_times("2026-04-01", "2026-04-03", "").unwrap(),
+            (json!({"date":"2026-04-01"}), json!({"date":"2026-04-03"}))
+        );
+    }
+
+    #[test]
     fn boundaries_check_both_offsets_across_dst() {
         let start = "2026-03-29T01:30:00+01:00";
-        assert!(event_times(start, "2026-03-29T03:30:00+02:00", "Europe/Berlin").is_ok());
+        assert!(
+            event_times(
+                "2026-03-29T01:30:00+02:00",
+                "2026-03-29T03:30:00+02:00",
+                "Europe/Berlin"
+            )
+            .is_err()
+        );
         assert!(event_times(start, "2026-03-29T03:30:00+01:00", "Europe/Berlin").is_err());
         assert!(event_times("2026-02-29", "2026-03-01", "").is_err());
         assert!(event_times("2026-01-01", "2026-01-01", "").is_err());
