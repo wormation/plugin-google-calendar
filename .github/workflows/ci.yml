@@ -14,9 +14,13 @@ jobs:
           persist-credentials: false
       - run: cargo test --locked
       - id: build
-        uses: wormation/plugin-release-action@97bca9720ae4b14fca1d9114e6a8bbf05b12967a # v1.15.0
+        uses: wormation/plugin-release-action@27380dc8b9c828b758380b9efeb2ce707b4b221e # v1.22.0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: google-calendar-candidate
           path: ${{ steps.build.outputs.bundle-path }}
           if-no-files-found: error
+      - name: Verify the candidate's access and example flow
+        env:
+          BUNDLE: ${{ steps.build.outputs.bundle-path }}
+        run: python3 check.py --bundle "$BUNDLE"

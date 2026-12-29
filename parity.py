@@ -1,6 +1,7 @@
 """Replay Calendar requests through a disposable worker after real OAuth checks."""
 import argparse
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -12,17 +13,18 @@ AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN = "https://oauth2.googleapis.com"
 EDIT = ORIGIN + "/auth/calendar.events"
 READ = EDIT + ".readonly"
-NATIVE = "integration.googleCalendar"
+LIST = ORIGIN + "/auth/calendar.calendarlist.readonly"
+LIST_PATH = "/calendar/v3/users/me/calendarList"
 HOSTS = ["accounts.google.com", "oauth2.googleapis.com", "www.googleapis.com"]
 ITEM = dict(cursor="start+/=", title="Meeting", event="abc_123", start="2026-03-29T01:30:00+01:00",
             end="2026-03-29T03:30:00+02:00")
 BASE = dict(calendarId="primary", timeMin=ITEM["start"], timeMax=ITEM["end"])
+GROUP = "a" * 64 + "@group.calendar.google.com"
 CONFIG = dict(BASE, calendarId="team#work@example.com", operation="list", maxPages=2,
               timeMin="{{ $json.start }}", pageToken="{{ $json.cursor }}")
 CREATE = dict(operation="create", calendarId="primary", summary="{{ $json.title }}",
               start="{{ $json.start }}", end="{{ $json.end }}", timeZone="Europe/Berlin")
 UPDATE = dict(operation="update", calendarId="primary", eventId="{{ $json.event }}", location="")
-PREVIOUS_SHA = "7a49961f58709debc7cd1e2b37d1cf1ddd3c408a36d585e80877709aa142386b"
 DEFAULT_BUNDLE = Path("target/google-calendar.wormation-plugin")
 EMPTY = dict(events=[], nextPageToken=None, timeZone=None)
 EVENTS = [
@@ -53,9 +55,11 @@ def deny_retry(call, node, config):
             raise AssertionError(f"{method} accepted automatic retries")
 
 
-def recipes(plugin):
-    return {scope: next(r["id"] for r in plugin["credentialRequests"] if scope+")" in r["strategy"])
-            for scope in (READ, EDIT)}
+def calendar_type(plugin):
+    recipe, = [r for r in plugin["credentialRequests"] if READ + ")" in r["strategy"]]
+    assert EDIT + ")" in recipe["strategy"]
+    assert LIST in recipe["strategy"] and LIST_PATH in recipe["strategy"]
+    return recipe["id"]
 
 
 def denied(call, kind, config):
@@ -67,7 +71,7 @@ def denied(call, kind, config):
         assert result["status"] == "failed", result
 
 
-def install_calendar(call, bundle, provider, accounts, marketplace=False):
+def install_calendar(call, bundle, marketplace=False):
     raw = bundle.read_bytes()
     component = base64.b64decode(json.loads(raw)["component"], validate=True)
     if bundle == DEFAULT_BUNDLE:
@@ -76,22 +80,60 @@ def install_calendar(call, bundle, provider, accounts, marketplace=False):
     plugin = api.install(call, bundle, "wormation/plugin-google-calendar" if marketplace else None)
     kind, = plugin["kinds"]
     assert kind == f"tenantpkg.google-calendar.calendar.events@{plugin['version']}:{digest}"
-    targets = recipes(plugin)
-    assert plugin["providerPin"] == provider["providerPin"] and len(plugin["credentialRequests"]) == 2
+    target = calendar_type(plugin)
+    assert not plugin.get("providerPin") and len(plugin["credentialRequests"]) == 1
+    assert sorted(plugin["requestedHosts"]) == HOSTS
     print(kind, "bundle SHA-256", hashlib.sha256(raw).hexdigest(), flush=True)
     activation = dict(package="google-calendar", version=plugin["version"], installation=plugin["installation"],
-                      enabled=True, hosts=HOSTS, approvedTypes=list(targets.values()), acknowledgeUnsigned=True)
+                      enabled=True, hosts=HOSTS, approvedTypes=[target], acknowledgeUnsigned=True)
+    operations = [dict(o, approved=True) for o in plugin["operations"] if o["operation"] == "choices:calendarId"]
+    assert len(operations) == 1
     call("PluginService/SetPluginActivation", **activation)
-    denied(call, kind, dict(BASE, credential=accounts[READ]))
-    candidates = call("PluginService/ListPluginCredentials", package=plugin["package"],
-                      version=plugin["version"])["candidates"]
-    changes = []
-    for scope, account in accounts.items():
-        row, = [c for c in candidates if c["id"] == account]
-        assert row["targetType"] == targets[scope] and not row.get("reason") and not row.get("linked")
-        changes.append(dict(id=account, targetType=targets[scope], revision=row["revision"], grant=True))
-    call("PluginService/SetPluginActivation", **activation, changes=changes)
-    return kind, activation
+    catalog = {t["type"]: t for t in call("CredentialService/ListCredentialTypes")["types"]}
+    assert not catalog[target].get("providerType") and catalog[target]["oauthAppProvider"] == "google"
+    access, = [f for f in catalog[target]["fields"] if f["name"] == "access"]
+    assert access["defaultValue"] == "read" and access["editPolicy"] == "locked" and access["lockReason"]
+    assert [o["value"] for o in access["options"]] == ["read", "edit"]
+    return kind, dict(activation, operations=operations)
+
+
+def deny_lookup(call, request):
+    try:
+        call("PluginService/LookupPluginChoices", **request)
+    except RuntimeError as err:
+        assert "sentinel" not in str(err) and "access-" not in str(err), err
+    else:
+        raise AssertionError("unauthorized lookup")
+
+
+def check_picker(call, flow_id, kind, accounts, activation, calls, oauth):
+    base = dict(kind=kind, field="calendarId", flowId=flow_id, credentialId=accounts[READ])
+    deny_lookup(call, base)
+    call("PluginService/SetPluginActivation", **activation)
+    call("FlowService/ListNodeTypes")
+    call("FlowService/GetFlow", id=flow_id)
+    assert not calls
+    for account in accounts.values():
+        request = dict(base, credentialId=account, search="TeAm")
+        first = call("PluginService/LookupPluginChoices", **request)
+        assert first["choices"] == [dict(label="Team Europe", value=GROUP, detail="writer")], first
+        assert "cursor" not in json.dumps(first)
+        more = dict(request, continuation=first["continuation"])
+        deny_lookup(call, dict(more, search="personal"))
+        deny_lookup(call, dict(more, credentialId=next(a for a in accounts.values() if a != account)))
+        second = call("PluginService/LookupPluginChoices", **more)
+        assert second == {"choices": [dict(label="Team West", value="west@example.org", detail="reader")]}, second
+    assert len(calls) == 4
+    oauth.authorize(call, accounts[READ], "expired-picker", AUTH, READ+" "+LIST, expires=1)
+    oauth.revoked.add("refresh-expired-picker")
+    deny_lookup(call, base)
+    assert oauth.refreshes[-1] == "refresh-expired-picker" and len(calls) == 4
+    oauth.authorize(call, accounts[READ], "read", AUTH, READ+" "+LIST)
+    call("PluginService/SetPluginActivation", **dict(activation, operations=[]))
+    deny_lookup(call, more)
+    assert len(calls) == 4
+    calls.clear()
+    print("Both picker roles, search, cursor binding and grant withdrawal passed", flush=True)
 
 
 def save_and_reopen(call, flow):
@@ -108,11 +150,17 @@ def execute(call, flow, items):
     assert state["status"] == "succeeded", state.get("error")
 
     def output(node, port="main"):
-        result = call("RunService/GetNodeData", runId=run, nodeId=node, side="DATA_SIDE_OUTPUT",
-                      sourceNodeId=node, sourcePort=port)
-        assert result["selected"]["port"] == port
-        assert "access-" not in json.dumps(result) and "sentinel" not in json.dumps(result)
-        return json.loads(result["itemsJson"])
+        rows = []
+        while True:
+            result = call("RunService/GetNodeData", runId=run, nodeId=node, side="DATA_SIDE_OUTPUT",
+                          sourceNodeId=node, sourcePort=port, offset=len(rows), limit=500)
+            assert result["selected"]["port"] == port
+            assert "access-" not in json.dumps(result) and "sentinel" not in json.dumps(result)
+            page = json.loads(result["itemsJson"])
+            rows.extend(page)
+            if len(rows) == int(result.get("total", 0)):
+                return rows
+            assert page and len(rows) < int(result["total"])
     return output
 
 
@@ -122,7 +170,7 @@ def downstream(call, kind, config, account, *, collect=False):
     step = dict(id="calendar", type=kind, configJson=json.dumps(dict(config, credential=account)))
     if collect:
         step["settings"] = {"onError": "ON_ERROR_ERROR_OUTPUT"}
-    path = "$json.events[0].id" if config["operation"] == "list" else "$json.id"
+    path = "$json.events[0].id" if config.get("combineEvents") else "$json.id"
     output = dict(keepOnlySet=True, assignments=[
         dict(name="event", value="{{ " + path + " }}"),
         dict(name="source", value="{{ $('" + start["id"] + "').linked().title }}")])
@@ -131,7 +179,28 @@ def downstream(call, kind, config, account, *, collect=False):
     return save_and_reopen(call, flow)
 
 
-def upgrade(call, pinned, kind, calls):
+def check_event_mapping(call, kind, account, calls):
+    """Run the documented List → Update mapping on one simulated event."""
+    flow = call("FlowService/CreateFlow", name="Reschedule one event")["flow"]
+    start, = flow["nodes"]
+    read = dict(BASE, operation="list", credential=account)
+    change = dict(operation="update", calendarId=read["calendarId"], credential=account,
+                  eventId="{{ $json.id }}", summary="Moved",
+                  start="2026-03-30T09:00:00+02:00", end="2026-03-30T10:00:00+02:00")
+    flow.update(nodes=[start, dict(id="list", type=kind, configJson=json.dumps(read)),
+                       dict(id="move", type=kind, configJson=json.dumps(change))],
+                edges=[{"from": start["id"], "to": "list"}, {"from": "list", "to": "move"}])
+    calls.clear()
+    result = execute(call, save_and_reopen(call, flow), [{}])
+    assert [method for method, _, _ in calls] == ["GET", "PATCH"]
+    assert urlsplit(calls[1][1]).path == "/calendar/v3/calendars/primary/events/abc_123"
+    assert calls[1][2] == dict(summary="Moved", start=dict(dateTime=change["start"], date=None),
+                               end=dict(dateTime=change["end"], date=None))
+    assert result("move") == [dict(calls[1][2], id=ITEM["event"], etag="revision")]
+    print("List → Update used the event ID and preserved omitted fields", flush=True)
+
+
+def upgrade(call, pinned, kind, account, calls):
     flow = call("FlowService/GetFlow", id=pinned["id"])["flow"]
     assert flow["nodes"] == pinned["nodes"] and flow["draftVersion"] == pinned["draftVersion"]
     calls.clear()
@@ -139,7 +208,8 @@ def upgrade(call, pinned, kind, calls):
     original = calls.copy()
     assert len(original) == 2 and all(method == "GET" for method, _, _ in original)
     step = next(n for n in flow["nodes"] if n["id"] == "calendar")
-    selection = dict(nodeId="calendar", source=step["type"], target=kind, configJson=step["configJson"])
+    config = dict(json.loads(step["configJson"]), credential=account, combineEvents=True)
+    selection = dict(nodeId="calendar", source=step["type"], target=kind, configJson=json.dumps(config))
     review = call("FlowService/ReviewPluginUpgrade", flow=flow, selection=[selection])
     assert review["diagnostics"][0]["status"] == "Ready", review["diagnostics"]
     patch, = review["patch"]
@@ -154,7 +224,32 @@ def upgrade(call, pinned, kind, calls):
                     expectedDraftVersion=saved["draftVersion"])["flow"]
     assert restored["nodes"] == pinned["nodes"] and calls == original
     calls.clear()
-    print("0.1.0 pin, reviewed draft upgrade and rollback passed", flush=True)
+    assert execute(call, restored, [ITEM])("calendar") == [PAGE] and calls == original
+    calls.clear()
+    print("Pinned revision, reviewed draft upgrade and rollback passed", flush=True)
+
+
+def check_retirement(call, provider, previous, legacy):
+    retired = {r["id"] for p in (provider, previous) for r in p["credentialRequests"]}
+    assert retired.isdisjoint(t["type"] for t in call("CredentialService/ListCredentialTypes")["types"])
+    inventory = call("CredentialService/ListCredentials")
+    assert retired.issubset(inventory["savedOnlyPluginTypes"])
+    saved, = [c for c in inventory["credentials"] if c["id"] == legacy]
+    assert saved["editType"]["type"] == saved["type"] and saved["editType"]["authorizationCode"]
+    assert saved["linkedPluginTypes"]
+    edited = call("CredentialService/UpdateCredential", id=legacy, name="Existing Calendar",
+                  pluginTarget=saved["type"])["credential"]
+    assert edited["name"] == "Existing Calendar" and edited["editType"] == saved["editType"]
+    assert edited["linkedPluginTypes"] == saved["linkedPluginTypes"]
+    for recipe in [saved["type"], *saved["linkedPluginTypes"]]:
+        try:
+            call("CredentialService/CreateCredential", name="Retired", type=recipe,
+                 fields=dict(client_id="fixture", client_secret="sentinel"))
+        except RuntimeError as err:
+            assert "shared Google provider is retired" in str(err), err
+        else:
+            raise AssertionError("legacy account creation accepted")
+    print("Legacy owner and consumer hidden, new credentials blocked, existing edit retained", flush=True)
 
 
 def check(args):
@@ -165,21 +260,36 @@ def check(args):
     def respond(method, path, headers, raw):
         if path == "/token":
             return oauth.exchange(method, path, headers, raw)
-        assert headers["x-fixture-origin"] == ORIGIN and headers["Accept"] == "application/json"
-        role = "read" if method == "GET" else "edit"
-        assert headers["Authorization"] in ["Bearer access-native-"+role, "Bearer access-"+role]
+        assert headers["x-fixture-origin"] == ORIGIN
+        assert headers["Authorization"] == "Bearer access-edit" or (
+            method == "GET" and headers["Authorization"] == "Bearer access-read")
         body = json.loads(raw) if raw else None
         calls.append((method, path, body))
         url = urlsplit(path)
+        if url.path == LIST_PATH:
+            assert method == "GET" and not body
+            query = parse_qs(url.query)
+            assert query.pop("maxResults") == ["25"]
+            assert query.pop("fields") == ["nextPageToken,items(id,summary,summaryOverride,accessRole)"]
+            if not query:
+                return 200, dict(items=[
+                    dict(id=GROUP, summary="Work", summaryOverride="Team Europe", accessRole="writer"),
+                    dict(id="personal", summary="Personal", accessRole="owner"),
+                ], nextPageToken="cursor+/=")
+            assert query == dict(pageToken=["cursor+/="])
+            return 200, dict(items=[dict(id="west@example.org", summary="Team West", accessRole="reader")])
+        assert headers["Accept"] == "application/json"
         assert url.path.startswith("/calendar/v3/calendars/")
         query = parse_qs(url.query)
         assert "iCalUID" in query["fields"][0]
+        if mode in ("quota", "forbidden", "limited", "outage", "missing"):
+            status = dict(quota=403, forbidden=403, limited=429, outage=503, missing=404)[mode]
+            reason = "userRateLimitExceeded" if mode == "quota" else mode
+            return status, {"error": {"message": "sentinel", "errors": [{"reason": reason}]}}
         if method != "GET":
             assert headers["Content-Type"] == "application/json"
             if mode == "lost":
                 return None, None
-            if mode == "missing":
-                return 404, {"message":"access-edit"}
             if mode == "missing-write-id":
                 return 200, {"iCalUID":"series"}
             if method == "PATCH":
@@ -187,16 +297,39 @@ def check(args):
                 if mode == "all-day":
                     assert body["start"] == dict(date="2026-04-01", dateTime=None, timeZone=None)
             else:
-                assert method == "POST" and body["start"]["dateTime"] == ITEM["start"]
+                assert method == "POST"
+                if mode == "create-day":
+                    assert body["start"] == {"date": "2026-04-01"}
+                    assert body["end"] == {"date": "2026-04-02"}
+                else:
+                    assert body["start"]["dateTime"] == ITEM["start"]
             return 200, dict(body, id="abc_123", etag="revision")
         assert query["maxResults"] == ["100"] and query["orderBy"] == ["startTime"]
-        assert query["singleEvents"] == ["true"] and query["timeMin"] == [ITEM["start"]]
+        assert query["singleEvents"] == ["true"]
+        if mode == "rolling":
+            assert url.path.endswith(f"/{GROUP}/events")
+            start = datetime.fromisoformat(query["timeMin"][0])
+            end = datetime.fromisoformat(query["timeMax"][0])
+            assert end - start == timedelta(days=7)
+            assert abs(datetime.now(timezone.utc) - start) < timedelta(minutes=1)
+            first = parse_qs(urlsplit(calls[0][1]).query)
+            assert all(query[key] == first[key] for key in ["timeMin", "timeMax"])
+            if len(calls) % 2:
+                assert "pageToken" not in query
+                return 200, {"items":[EVENTS[0]], "nextPageToken":"continue"}
+            assert query["pageToken"] == ["continue"]
+            return 200, {"items":[EVENTS[1]]}
+        assert query["timeMin"] == [ITEM["start"]]
         assert query["timeMax"] == [ITEM["end"]]
         token = query.get("pageToken", [""])[0]
         n = len(calls)
         if mode == "empty":
             assert url.path.endswith("/primary/events") and not token
             return 200, {}
+        if mode == "map-event":
+            return 200, dict(items=[dict(CREATED, iCalUID="series@example.org")])
+        if mode == "origins":
+            return 200, {"items": EVENTS[:(n - 1) % 3]}
         if mode in ("pages", "cursor"):
             assert token == [ITEM["cursor"], "next+/="][n-1]
             return 200, dict(items=[EVENTS[n-1]], nextPageToken="next+/=" if n == 1 else "continue+/=",
@@ -211,6 +344,11 @@ def check(args):
             return 200, b'{"items":'
         if mode == "oversize":
             return 200, b'{}'.ljust(512*1024+1)
+        if mode == "full-page":
+            page = dict(items=[dict(id=str(i), description="x"*5100) for i in range(100)])
+            raw = json.dumps(page).encode()
+            assert len(raw) <= 512*1024
+            return 200, raw.ljust(512*1024)
         if mode == "result":
             return 200, dict(items=[dict(id="v", description="x"*350000)], nextPageToken=str(n) if n < 3 else None)
         if mode == "aggregate":
@@ -224,40 +362,62 @@ def check(args):
             return 200, dict(items=[dict(id="vid")]*101)
         raise AssertionError(f"unexpected GET in {mode}")
 
-    with api.tenant(respond) as call:
-        native, accounts = {}, {}
-        for scope, role in [(READ,"read"),(EDIT,"edit")]:
-            native[scope] = call("CredentialService/CreateCredential", name="Native "+role,
-                type="oauth2AuthorizationCode", presetId="google-calendar", fields=dict(origin=ORIGIN,
-                authorizationUrl=AUTH, tokenUrl=TOKEN+"/token", clientId="fixture", clientSecret="sentinel",
-                scope=scope))["credential"]["id"]
-            oauth.authorize(call, native[scope], "native-"+role, AUTH, scope)
-        assert api.native_resume(call, NATIVE, dict(BASE, credential=native[READ]), [ITEM]) == [
-            {"events":[], "nextPageToken":None, "timeZone":None}]
-        calls.clear()
-        provider = api.install(call, args.provider, "wormation/credential-provider-google" if args.marketplace else None)
-        types = recipes(provider)
-        consent.activate(call, provider, list(types.values()), hosts=HOSTS)
-        for scope, role in [(READ,"read"),(EDIT,"edit")]:
-            accounts[scope] = call("CredentialService/CreateCredential", type=types[scope], name="Calendar "+role,
-                fields=dict(client_id="fixture", client_secret="sentinel"))["credential"]["id"]
-            oauth.authorize(call, accounts[scope], role, AUTH, scope)
+    with api.tenant(respond, upgrade=bool(args.previous)) as call:
         if args.previous:
-            assert hashlib.sha256(args.previous.read_bytes()).hexdigest() == PREVIOUS_SHA
-            old, _ = install_calendar(call, args.previous, provider, accounts)
-            saved = downstream(call, old, CONFIG, accounts[READ])
+            provider = api.install(call, args.legacy_provider)
+            read, = [r["id"] for r in provider["credentialRequests"] if READ in r["strategy"]]
+            consent.activate(call, provider, [read], hosts=HOSTS)
+            previous = api.install(call, args.previous)
+            legacy = call("CredentialService/CreateCredential", type=read, name="Legacy Calendar",
+                          fields=dict(client_id="fixture", client_secret="sentinel"))["credential"]["id"]
+            oauth.authorize(call, legacy, "read", AUTH, READ)
+            consent.link(call, previous, legacy, hosts=HOSTS)
+            saved = downstream(call, previous["kinds"][0], CONFIG, legacy)
             call("VersionService/PublishFlow", flowId=saved["id"], expectedDraftVersion=saved["draftVersion"],
                  expectedPublishedVersion=saved.get("publishedVersion", "0"))
             pinned = call("FlowService/GetFlow", id=saved["id"])["flow"]
-        kind, activation = install_calendar(call, args.bundle, provider, accounts, args.marketplace)
+            call.upgrade()
+            check_retirement(call, provider, previous, legacy)
+            oauth.authorize(call, legacy, "read", AUTH, READ)
+        accounts = {}
+        kind, activation = install_calendar(call, args.bundle, args.marketplace)
+        recipe, = activation["approvedTypes"]
+        def app(provider):
+            return call("CredentialService/CreateOAuthApp", providerId=provider, name=provider,
+                        clientId="fixture", clientSecret="sentinel")["app"]["id"]
+        shared = app("google")
+        for invalid, fields in [(app("custom"), {}), (shared, {"client_secret":"override"}),
+                                (shared, {"client_id":"override"})]:
+            try:
+                call("CredentialService/CreateCredential", type=recipe, name="Invalid",
+                     fields=fields, oauthAppId=invalid)
+            except RuntimeError as err:
+                assert "OAuth" in str(err), err
+            else:
+                raise AssertionError("mismatched or mixed client accepted")
+        for scope, role in [(READ,"read"),(EDIT,"edit")]:
+            options = dict(oauthAppId=shared) if role == "read" else dict(
+                fields=dict(client_id="fixture", client_secret="sentinel", access=role))
+            account = call("CredentialService/CreateCredential", type=recipe, name="Calendar "+role,
+                           **options)["credential"]
+            assert account["publicMeta"]["access"] == role
+            if role == "read":
+                assert account["oauthAppId"] == shared and "client_id" not in account["publicMeta"]
+            accounts[scope] = account["id"]
+            if role == "read":
+                for granted in (READ, EDIT+" "+LIST, READ+" "+LIST+" "+EDIT):
+                    oauth.authorize(call, account["id"], "mismatch", AUTH, READ+" "+LIST, granted=granted)
+                    denied(call, kind, dict(BASE, credential=account["id"]))
+            oauth.authorize(call, accounts[scope], role, AUTH, scope+" "+LIST, granted=LIST+" "+scope)
+        if args.previous:
+            denied(call, kind, dict(BASE, credential=legacy))
         for config in [CREATE, UPDATE]:
             denied(call, kind, dict(config, credential=accounts[READ]))
-            for node, who in [(NATIVE, native[EDIT]), (kind, accounts[EDIT])]:
-                deny_retry(call, node, dict(config, credential=who))
+            deny_retry(call, kind, dict(config, credential=accounts[EDIT]))
         assert not calls
         smoke = {"format":1, "variables":{}, "flows":[{
             "key":"1f6cfbaa-4e31-42b6-a366-9c2ee9c923ab", "name":"Google Calendar · list events",
-            "credentials":[{"type":types[READ],"name":"Calendar read"}],
+            "credentials":[{"type":recipe,"name":"Calendar read"}],
             "settings":{"tags":["node-smoke-test"]},
             "definition":{"edges":[{"from":"start","to":"read"}],"nodes":[
                 {"id":"start","type":"trigger.start","position":{"x":0,"y":0},"config":{}},
@@ -266,71 +426,111 @@ def check(args):
             ]}}]}
         if args.previous:
             mode = "pages"
-            upgrade(call, pinned, kind, calls)
-        if args.marketplace or (args.bundle == DEFAULT_BUNDLE and not args.export_smoke):
+            upgrade(call, pinned, kind, accounts[READ], calls)
+        if args.marketplace or not args.export_smoke:
             checked_in = json.loads(Path("smoke.json").read_text())
-            if args.migration and hashlib.sha256(args.bundle.read_bytes()).hexdigest() == PREVIOUS_SHA:
-                # The native replacement catalog still targets the original release.
-                checked_in["flows"][0]["definition"]["nodes"][1]["type"] = kind
             assert checked_in == smoke
         flow_id, = call("VersionService/ImportBundle",bundleJson=json.dumps(smoke))["flowIds"]
         saved = call("FlowService/GetFlow", id=flow_id)["flow"]
         node, = [n for n in saved["nodes"] if n["type"] == kind]
         assert json.loads(node["configJson"])["credential"] == accounts[READ]
+        check_picker(call, flow_id, kind, accounts, activation, calls, oauth)
         mode = "empty"
-        assert execute(call, saved, [{}])("read") == [EMPTY]
+        assert execute(call, saved, [{}])("read") == []
         assert len(calls) == 1
-        print("Fixed-window smoke: one GET, one empty calendar item", flush=True)
-        for mode, config, expected, event_id, methods in [
-            ("pages", CONFIG, PAGE, "e1", ["GET", "GET"]),
-            ("create", CREATE, CREATED, ITEM["event"], ["POST"]),
-            ("update", UPDATE, UPDATED, ITEM["event"], ["PATCH"]),
+        print("Fixed-window smoke: one GET, zero events and zero rows", flush=True)
+        for mode, count, expected in [
+            ("full-page", 1, [dict(id=str(i), description="x"*5100) for i in range(100)]),
+            ("ten", 10, [dict(id=f"v{n}_{i}") for n in range(1, 11) for i in range(100)]),
+        ]:
+            for account in accounts.values():
+                calls.clear()
+                node["configJson"] = json.dumps(dict(BASE, credential=account, maxPages=count))
+                assert execute(call, saved, [{}])("read") == expected
+                assert len(calls) == count
+            print(mode, len(expected), "events per account in order", flush=True)
+        mode = "rolling"
+        for scope, dates, count in [(EDIT, {}, 1), (READ, dict(timeMin="", timeMax=""), 16)]:
+            calls.clear()
+            config = dict(calendarId=GROUP, operation="list", maxPages=5, credential=accounts[scope], **dates)
+            result = api.run(call, kind, config, [{}] * count)
+            assert result["status"] == "succeeded", result.get("error")
+            assert len(calls) == 2 * count
+            assert json.loads(result["itemsJson"]) == EVENTS * count
+        print("Group calendar: one seven-day window across pages and batches", flush=True)
+        mode = "origins"
+        calls.clear()
+        inputs = [dict(ITEM, title=f"Input {i}") for i in range(18)]
+        flow = downstream(call, kind, dict(BASE, combineEvents=False), accounts[READ])
+        data = execute(call, flow, inputs)
+        expected = [(event, row["title"]) for i, row in enumerate(inputs) for event in EVENTS[:i % 3]]
+        assert data("calendar") == [event for event, _ in expected]
+        assert data("out") == [dict(event=event["id"], source=title) for event, title in expected]
+        print("Zero, one and two event rows per input retained their original sources", flush=True)
+        for mode, config, expected, ids, methods in [
+            ("pages", CONFIG, EVENTS, ["e1", "e2"], ["GET", "GET"]),
+            ("pages", dict(CONFIG,combineEvents=True), [PAGE], ["e1"], ["GET", "GET"]),
+            ("create", CREATE, [CREATED], [ITEM["event"]], ["POST"]),
+            ("update", UPDATE, [UPDATED], [ITEM["event"]], ["PATCH"]),
         ]:
             calls.clear()
             flow = downstream(call, kind, config, accounts[READ if mode == "pages" else EDIT])
             data = execute(call, flow, [ITEM])
-            assert data("calendar") == [expected]
-            assert data("out") == [dict(event=event_id, source=ITEM["title"])]
+            assert data("calendar") == expected
+            assert data("out") == [dict(event=event_id, source=ITEM["title"]) for event_id in ids]
             assert [method for method, _, _ in calls] == methods
         print("Reopened List/Create/Update drafts: exact outputs, expressions and origins passed", flush=True)
+        mode = "map-event"
+        check_event_mapping(call, kind, accounts[EDIT], calls)
         for mode, config, count, error in [
+            ("partial", dict(BASE,timeMax=""), 0, "set both Window start and Window end"),
+            ("partial", dict(BASE,timeMin=""), 0, "set both Window start and Window end"),
+            ("rolling-token", dict(calendarId=GROUP,pageToken="continue"), 0, "original page token"),
+            ("empty", dict(BASE,combineEvents=True), 1, None),
             ("empty", BASE, 1, None), ("pages", CONFIG, 2, None), ("cursor", dict(CONFIG,maxPages=1), 1, None),
-            ("ten", dict(BASE,maxPages=10), 10, None), ("repeat", CONFIG, 1, "repeated page token"),
+            ("repeat", CONFIG, 1, "repeated page token"),
             ("bad-id", BASE, 1, "without a provider ID"), ("too-many", BASE, 1, "requested page size"),
             ("malformed", BASE, 1, "not valid JSON"), ("missing-write-id", CREATE, 1, "without a provider ID"),
             ("expired", BASE, 1, "rejected the OAuth grant"), ("oversize", BASE, 1, "524288 bytes"),
-            ("result", BASE, 3, "output byte limit"), ("aggregate", BASE, 16, "output byte limit"),
+            ("missing", BASE, 1, "HTTP 404"),
+            ("forbidden", BASE, 1, "permissions"), ("quota", BASE, 1, "Calendar API quota"),
+            ("limited", BASE, 1, "rate limit"), ("outage", BASE, 1, "try the read again later"),
+            ("limited", CREATE, 1, "rate limit"), ("outage", UPDATE, 1, "check whether the change was saved"),
+            ("result", dict(BASE,combineEvents=True), 3, "output byte limit"), ("aggregate", BASE, 16, "output byte limit"),
             ("overflow", BASE, 5, "output byte limit"),
             ("create", CREATE, 1, None), ("wrong-offset", dict(CREATE,timeZone="UTC"), 0, "offsets must match"),
+            ("create-day", dict(CREATE,start="2026-04-01",end="2026-04-02",timeZone=""), 1, None),
             ("update", UPDATE, 1, None), ("timed", dict(CREATE, **UPDATE), 1, None),
             ("all-day", dict(UPDATE,start="2026-04-01",end="2026-04-03"), 1, None),
             ("missing", UPDATE, 1, "HTTP 404"), ("lost", CREATE, 1, ""), ("lost", UPDATE, 1, ""),
         ]:
-            scope = READ if config.get("operation","list") == "list" else EDIT
+            scopes = (READ, EDIT) if config.get("operation","list") == "list" else (EDIT,)
             pair = []
-            for node, who in [(NATIVE, native[scope]), (kind, accounts[scope])]:
+            for scope in scopes:
                 calls.clear()
                 items = [ITEM]*16 if mode == "aggregate" else [ITEM]
-                result = api.run(call, node, dict(config, credential=who), items)
+                result = api.run(call, kind, dict(config, credential=accounts[scope]), items)
                 assert "access-" not in json.dumps(result) and "sentinel" not in json.dumps(result)
                 assert len(calls) == count and result["status"] == ("succeeded" if error is None else "failed"), (
-                    mode, node, len(calls), result.get("error"))
+                    mode, scope, len(calls), result.get("error"))
                 if error:
-                    assert error in result.get("error",""), (mode,node,result.get("error"))
+                    assert error in result.get("error",""), (mode,scope,result.get("error"))
                 pair.append((calls.copy(), json.loads(result.get("itemsJson") or "[]")))
-            assert pair[0] == pair[1], mode
+            if len(pair) == 2:
+                assert pair[0] == pair[1], mode
+            if mode == "empty":
+                assert pair[0][1] == ([EMPTY] if config.get("combineEvents") else [])
             if mode == "all-day":
-                assert pair[1][1] == [dict(UPDATED, start=dict(date="2026-04-01", dateTime=None, timeZone=None),
+                assert pair[0][1] == [dict(UPDATED, start=dict(date="2026-04-01", dateTime=None, timeZone=None),
                                           end=dict(date="2026-04-03", dateTime=None, timeZone=None))]
-            print(mode, count, "requests per implementation", flush=True)
-        for node, who in [(NATIVE, native[EDIT]), (kind, accounts[EDIT])]:
-            mode = "mixed"
-            calls.clear()
-            result = api.run(call, node, dict(CREATE, credential=who),
-                             [ITEM, dict(ITEM, title=""), dict(ITEM, title="Last")], collect=True)
-            assert [v["summary"] for v in json.loads(result["itemsJson"])] == ["Meeting", "Last"]
-            assert len(calls) == 2 and len(result["failures"]) == 1
-            assert "invalid event summary" in json.dumps(result["failures"])
+            print(mode, count, "requests per account", flush=True)
+        mode = "mixed"
+        calls.clear()
+        result = api.run(call, kind, dict(CREATE, credential=accounts[EDIT]),
+                          [ITEM, dict(ITEM, title=""), dict(ITEM, title="Last")], collect=True)
+        assert [v["summary"] for v in json.loads(result["itemsJson"])] == ["Meeting", "Last"]
+        assert len(calls) == 2 and len(result["failures"]) == 1
+        assert "invalid event summary" in json.dumps(result["failures"])
         calls.clear()
         flow = downstream(call, kind, CREATE, accounts[EDIT], collect=True)
         items = [dict(ITEM, title=f"Event {i}", index=i) for i in range(17)]
@@ -351,13 +551,9 @@ def check(args):
         assert len(calls) == 1
         print("Cross-window origins, collected failures and stop before next write passed", flush=True)
         calls.clear()
-        if args.migration:
-            for config, scope in [(CONFIG,READ),(CREATE,EDIT),(UPDATE,EDIT)]:
-                api.migration(call, [(NATIVE,native[scope]),(kind,accounts[scope])], config, activation)
-                assert not calls
         api.check_second_version(call, args.bundle, activation, flow_id)
         def withdraw():
-            consent.activate(call, provider, [], hosts=HOSTS)
+            call("PluginService/SetPluginActivation", **dict(activation, approvedTypes=[], operations=[]))
         result = api.resume_snapshot(call, kind, dict(BASE,credential=accounts[READ]), [{}], before_resume=withdraw)
         assert result["status"] == "failed" and not calls
         second = call("TeamService/CreateTenant", name="Second", slug="second")["tenantId"]
@@ -378,10 +574,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wormation", type=Path, default=Path("../../wormation"))
     parser.add_argument("--bundle", type=Path, default=DEFAULT_BUNDLE)
-    parser.add_argument("--previous", type=Path, help="published 0.1.0 bundle for upgrade and rollback")
-    parser.add_argument("--provider", type=Path, default=Path("../credential-provider-google/target/release-0.1.0/google-0.1.0.wormation-plugin"))
+    parser.add_argument("--previous", type=Path, help="published 0.1.1 provider-based bundle")
+    parser.add_argument("--legacy-provider", type=Path, default=Path("../credential-provider-google/google.wormation-plugin"))
     parser.add_argument("--marketplace", action="store_true")
-    parser.add_argument("--migration", action="store_true")
     parser.add_argument("--export-smoke",type=Path)
     args = parser.parse_args()
     sys.path.insert(0, str(args.wormation.resolve() / "crates/plugin-host/fixtures"))

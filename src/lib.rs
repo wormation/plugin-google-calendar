@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDate, Offset};
+use chrono::{DateTime, NaiveDate, Offset, TimeDelta, Utc};
 use http::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,6 +34,7 @@ struct Config {
     time_max: String,
     page_token: String,
     max_pages: Option<usize>,
+    combine_events: bool,
     event_id: String,
     summary: Option<String>,
     description: Option<String>,
@@ -61,8 +62,8 @@ impl Config {
         }
         match cfg.operation {
             Operation::List => {
-                if cfg.time_min.is_empty() || cfg.time_max.is_empty() {
-                    return Err("enter the beginning and end of the event window".into());
+                if cfg.time_min.trim().is_empty() != cfg.time_max.trim().is_empty() {
+                    return Err("set both Window start and Window end, or leave both blank for the next 7 days".into());
                 }
                 if !(1..=MAX_PAGES).contains(&cfg.max_pages.unwrap_or(5)) {
                     return Err(format!("maximum pages must be between 1 and {MAX_PAGES}"));
@@ -206,6 +207,14 @@ fn window(
     (from < to).then_some((from, to)).ok_or(error)
 }
 
+fn next_week(now_ms: i64) -> Result<(String, String), String> {
+    let start = DateTime::<Utc>::from_timestamp_millis(now_ms).ok_or("invalid worker time")?;
+    let end = start
+        .checked_add_signed(TimeDelta::days(7))
+        .ok_or("event window is out of range")?;
+    Ok((start.to_rfc3339(), end.to_rfc3339()))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Page {
@@ -243,19 +252,39 @@ impl GoogleCalendar {
             }
             _ => e,
         })?;
-        match StatusCode::from_u16(reply.status).map_err(|_|"invalid HTTP status")? {
-            StatusCode::UNAUTHORIZED => Err("Google Calendar rejected the OAuth grant (HTTP 401); authorize the credential again".into()),
-            status @ (StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) =>
-                Err(format!("Google Calendar returned HTTP {status}; check the calendar, event ID, and permissions")),
-            status if !status.is_success() => Err(format!("Google Calendar returned HTTP {status}")),
-StatusCode::NO_CONTENT if reply.body.is_empty()=>Ok(Value::Null),
-        _=>serde_json::from_slice(&reply.body).map_err(|_|"response is not valid JSON".into()),
+        let status = StatusCode::from_u16(reply.status).map_err(|_| "invalid HTTP status")?;
+        if !status.is_success() {
+            return Err(http_error(status, &method, &reply.body));
         }
+        if status == StatusCode::NO_CONTENT && reply.body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&reply.body).map_err(|_| "response is not valid JSON".into())
     }
-    fn list(cfg: &Config, scope: &Source) -> Result<Value, String> {
-        let min = render("timeMin", &cfg.time_min, scope)?;
-        let max = render("timeMax", &cfg.time_max, scope)?;
-        window(&min, &max)?;
+    fn list(cfg: &Config, scope: &Source) -> Result<Vec<Value>, String> {
+        let mut token = render("pageToken", &cfg.page_token, scope)?;
+        let (min, max) = if cfg.time_min.trim().is_empty() {
+            if !token.is_empty() {
+                return Err(
+                    "set Window start and Window end to the original page token's time range"
+                        .into(),
+                );
+            }
+            let now = match WINDOW_START.get() {
+                Some(ms) => ms,
+                None => {
+                    let ms = host::now_ms()?;
+                    WINDOW_START.set(Some(ms));
+                    ms
+                }
+            };
+            next_week(now)?
+        } else {
+            let min = render("timeMin", &cfg.time_min, scope)?;
+            let max = render("timeMax", &cfg.time_max, scope)?;
+            window(&min, &max)?;
+            (min, max)
+        };
         let mut url = Self::events(&cfg.calendar_id);
         url.query_pairs_mut().extend_pairs([
             ("timeMin", min.as_str()),
@@ -268,7 +297,6 @@ StatusCode::NO_CONTENT if reply.body.is_empty()=>Ok(Value::Null),
                 &format!("nextPageToken,timeZone,items({EVENT_FIELDS})"),
             ),
         ]);
-        let mut token = render("pageToken", &cfg.page_token, scope)?;
         let mut seen = BTreeSet::new();
         let mut events = Vec::new();
         let mut time_zone = None;
@@ -303,9 +331,14 @@ StatusCode::NO_CONTENT if reply.body.is_empty()=>Ok(Value::Null),
                 break;
             }
         }
-        Ok(
-            json!({"events":events,"nextPageToken":(!token.is_empty()).then_some(token),"timeZone":time_zone}),
-        )
+        if cfg.combine_events {
+            return Ok(vec![json!({
+                "events":events,
+                "nextPageToken":(!token.is_empty()).then_some(token),
+                "timeZone":time_zone,
+            })]);
+        }
+        Ok(events)
     }
 
     fn write(cfg: &Config, scope: &Source) -> Result<Value, String> {
@@ -328,6 +361,31 @@ StatusCode::NO_CONTENT if reply.body.is_empty()=>Ok(Value::Null),
         check_event(&result)?;
         Ok(result)
     }
+}
+
+fn http_error(status: StatusCode, method: &Method, body: &[u8]) -> String {
+    // Google also reports rate limits as 403. Never echo provider messages or IDs.
+    let quota = status == StatusCode::FORBIDDEN
+        && serde_json::from_slice::<Value>(body).is_ok_and(|v| {
+            matches!(
+                v.pointer("/error/errors/0/reason").and_then(Value::as_str),
+                Some("rateLimitExceeded" | "userRateLimitExceeded" | "quotaExceeded")
+            )
+        });
+    let advice = match status {
+        StatusCode::UNAUTHORIZED => "rejected the OAuth grant; authorize the credential again",
+        StatusCode::TOO_MANY_REQUESTS => "rate limit reached; wait and reduce request frequency",
+        _ if quota => "rate limit reached; wait and check the Calendar API quota",
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
+            "check the calendar, event ID, and permissions"
+        }
+        s if s.is_server_error() && method != Method::GET => {
+            "service unavailable; check whether the change was saved before resubmitting"
+        }
+        s if s.is_server_error() => "service unavailable; try the read again later",
+        _ => return format!("Google Calendar returned HTTP {status}"),
+    };
+    format!("Google Calendar returned HTTP {status}: {advice}")
 }
 
 fn check_event(event: &Value) -> Result<(), String> {
@@ -364,7 +422,10 @@ fn output_size(value: &Value) -> Result<usize, String> {
 }
 
 // Each execution gets a fresh component instance shared by all batch windows.
-thread_local! {static REMAINING:Cell<usize>=const{Cell::new(MAX_OUTPUT_BYTES)};}
+thread_local! {
+    static REMAINING: Cell<usize> = const { Cell::new(MAX_OUTPUT_BYTES) };
+    static WINDOW_START: Cell<Option<i64>> = const { Cell::new(None) };
+}
 fn charge(value: &Value) -> Result<(), NodeError> {
     let left = output_size(value)
         .ok()
@@ -379,23 +440,29 @@ fn charge(value: &Value) -> Result<(), NodeError> {
 impl api::exports::wormation::node::node::Guest for GoogleCalendar {
     fn descriptors() -> Vec<Descriptor> {
         vec![Descriptor{kind:KIND.into(),display_name:"Google Calendar".into(),category:"Integrations".into(),description:"List, create, or update events on one Google Calendar.".into(),
-        icon:"calendar-days".into(),inputs:vec!["main".into()],outputs:vec!["main".into()],dynamic_outputs:false,automatic_retry:false,
-        requires:vec![Capability::Batch,Capability::Http,Capability::Expressions],
-        config_schema:json!({"pagedReads":true,"fields":[
-                {"name":"calendarId","label":"Calendar ID (or primary)","type":"string","runtimeExpression":false,"required":true},
-                {"name":"operation","label":"Operation","type":"select","default":"list","runtimeExpression":false,
+        icon:"plugin:calendar".into(),inputs:vec!["main".into()],outputs:vec!["main".into()],dynamic_outputs:false,automatic_retry:false,
+        requires:vec![Capability::Batch,Capability::Http,Capability::Expressions,Capability::Clock],
+        config_schema:json!({"pagedReads":true,"lookups":{"calendarId":{
+            "path":"/calendar/v3/users/me/calendarList",
+            "query":{"maxResults":{"value":"25"},"fields":{"value":"nextPageToken,items(id,summary,summaryOverride,accessRole)"}},
+            "page":{"cursor":"pageToken","next":"/nextPageToken"},
+            "items":"/items","label":["/summaryOverride","/summary"],"value":"/id","detail":"/accessRole"
+        }},"fields":[
+                {"name":"calendarId","label":"Calendar","type":"string","runtimeExpression":false,"required":true,"placeholder":"primary","description":"Search by calendar name or enter primary or a full calendar ID. For group calendars, include the @group.calendar.google.com suffix."},
+                {"name":"operation","label":"Operation","type":"select","default":"list","runtimeExpression":false,"description":"Create and Update need Read and write access and permission to edit this calendar. Each input item makes one change.",
                  "options":[{"value":"list","label":"List events"},{"value":"create","label":"Create event"},{"value":"update","label":"Update event"}]},
-                {"name":"timeMin","label":"Window start (RFC 3339)","type":"string","expression":true,"showIf":{"operation":["list"]}},
-                {"name":"timeMax","label":"Window end (RFC 3339)","type":"string","expression":true,"showIf":{"operation":["list"]}},
-                {"name":"maxPages","label":"Maximum pages (1–10)","type":"number","default":5,"runtimeExpression":false,"showIf":{"operation":["list"]}},
-                {"name":"pageToken","label":"Page token (optional)","type":"string","expression":true,"showIf":{"operation":["list"]}},
-                {"name":"eventId","label":"Provider event ID","type":"string","expression":true,"showIf":{"operation":["update"]}},
-                {"name":"summary","label":"Title","type":"string","expression":true,"showIf":{"operation":["create","update"]}},
-                {"name":"description","label":"Description","type":"text","expression":true,"showIf":{"operation":["create","update"]}},
-                {"name":"location","label":"Location","type":"string","expression":true,"showIf":{"operation":["create","update"]}},
-                {"name":"start","label":"Start (date or RFC 3339)","type":"string","expression":true,"showIf":{"operation":["create","update"]}},
-                {"name":"end","label":"End (date or RFC 3339)","type":"string","expression":true,"showIf":{"operation":["create","update"]}},
-                {"name":"timeZone","label":"IANA time zone (optional)","type":"string","widget":"timezone","clearable":true,"expression":true,"showIf":{"operation":["create","update"]}}
+                {"name":"timeMin","label":"Window start (RFC 3339)","type":"string","expression":true,"showIf":{"operation":["list"]},"placeholder":"Now","description":"Leave both dates blank for the next 7 days, or enter both timestamps with UTC offsets."},
+                {"name":"timeMax","label":"Window end (RFC 3339)","type":"string","expression":true,"showIf":{"operation":["list"]},"placeholder":"7 days from now","description":"Events starting at or after this time are excluded. Example: 2027-01-08T00:00:00Z."},
+                {"name":"maxPages","label":"Maximum pages (1–10)","type":"number","default":5,"runtimeExpression":false,"showIf":{"operation":["list"]},"description":"Each page holds up to 100 events. Use a fixed window and combine events to get a continuation token at the limit."},
+                {"name":"pageToken","label":"Page token (optional)","type":"string","expression":true,"showIf":{"operation":["list"]},"description":"To resume a search, enter the same fixed start and end as the original request."},
+                {"name":"combineEvents","label":"Combine events into one item","type":"boolean","widget":"checkbox","default":false,"runtimeExpression":false,"showIf":{"operation":["list"]},"description":"By default each event is a separate row. Enable to return an events array, nextPageToken and timeZone even when there are no events."},
+                {"name":"eventId","label":"Provider event ID","type":"string","expression":true,"showIf":{"operation":["update"]},"description":"Map id from List or Create on the same calendar. Each matching input updates an event. Google uses a separate iCalUID.","placeholder":"{{ $json.id }}"},
+                {"name":"summary","label":"Title","type":"string","expression":true,"showIf":{"operation":["create","update"]},"description":"Required for Create. For Update, supply at least one change and omit unchanged fields. Maximum 1,024 bytes."},
+                {"name":"description","label":"Description","type":"text","expression":true,"showIf":{"operation":["create","update"]},"description":"Up to 8,192 bytes. An explicit empty string clears the description on Update."},
+                {"name":"location","label":"Location","type":"string","expression":true,"showIf":{"operation":["create","update"]},"description":"Up to 1,024 bytes. An explicit empty string clears the location on Update."},
+                {"name":"start","label":"Start (date or RFC 3339)","type":"string","expression":true,"showIf":{"operation":["create","update"]},"description":"Set both dates for Create or to reschedule. Use 2027-01-05 for all day or 2027-01-05T09:00:00+01:00 for a timed event."},
+                {"name":"end","label":"End (date or RFC 3339)","type":"string","expression":true,"showIf":{"operation":["create","update"]},"description":"Use the same format as Start. For an all-day event, enter the first date after the event."},
+                {"name":"timeZone","label":"IANA time zone (optional)","type":"string","widget":"timezone","clearable":true,"expression":true,"showIf":{"operation":["create","update"]},"description":"Leave blank for all-day events. For timed events, both offsets must match this zone on their respective dates."}
         ]}).to_string()}]
     }
     fn output_ports(_: String, _: String) -> Vec<String> {
@@ -422,16 +489,18 @@ impl api::exports::wormation::node::node::Guest for GoogleCalendar {
                 };
                 let result = match config.operation {
                     Operation::List => Self::list(&config, &source),
-                    _ => Self::write(&config, &source),
+                    _ => Self::write(&config, &source).map(|event| vec![event]),
                 };
                 match result {
-                    Ok(item) => {
-                        charge(&item)?;
-                        rows.push(Outcome::Item(OutputItem {
-                            port: "main".into(),
-                            item: item.to_string(),
-                            origin: Some(source),
-                        }));
+                    Ok(items) => {
+                        for item in items {
+                            charge(&item)?;
+                            rows.push(Outcome::Item(OutputItem {
+                                port: "main".into(),
+                                item: item.to_string(),
+                                origin: Some(source.clone()),
+                            }));
+                        }
                     }
                     Err(message) => {
                         rows.push(Outcome::Failure(ItemError {
@@ -453,6 +522,65 @@ api::export_v3!(GoogleCalendar with_types_in api);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_advice_distinguishes_quota_from_access_and_protects_writes() {
+        let body =
+            br#"{"error":{"message":"private","errors":[{"reason":"userRateLimitExceeded"}]}}"#;
+        for (status, method, expected) in [
+            (403, Method::GET, "quota"),
+            (404, Method::GET, "permissions"),
+            (429, Method::POST, "rate limit"),
+            (503, Method::GET, "try the read again later"),
+            (503, Method::PATCH, "check whether the change was saved"),
+        ] {
+            let message = http_error(StatusCode::from_u16(status).unwrap(), &method, body);
+            assert!(message.contains(expected) && message.contains(&status.to_string()));
+            assert!(!message.contains("private"));
+        }
+        assert!(
+            http_error(StatusCode::FORBIDDEN, &Method::GET, b"private").contains("permissions")
+        );
+    }
+
+    #[test]
+    fn form_explains_each_field_and_uses_only_calendar_discovery() {
+        use api::exports::wormation::node::node::Guest;
+        let descriptor = GoogleCalendar::descriptors().pop().unwrap();
+        let schema: Value = serde_json::from_str(&descriptor.config_schema).unwrap();
+        assert_eq!(schema["lookups"].as_object().unwrap().len(), 1);
+        assert_eq!(
+            schema["lookups"]["calendarId"]["path"],
+            "/calendar/v3/users/me/calendarList"
+        );
+        for field in schema["fields"].as_array().unwrap() {
+            assert_ne!(field["name"], "credential");
+            assert!(
+                field["description"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_defaults_to_seven_days_only_when_both_dates_are_blank() {
+        let mut cfg = json!({"operation":"list","calendarId":"team@group.calendar.google.com"});
+        assert!(Config::parse(&cfg.to_string()).is_ok());
+        cfg["timeMin"] = json!(" ");
+        cfg["timeMax"] = json!("");
+        assert!(Config::parse(&cfg.to_string()).is_ok());
+        for field in ["timeMin", "timeMax"] {
+            let mut partial = cfg.clone();
+            partial[field] = json!("2026-03-28T12:00:00Z");
+            assert!(Config::parse(&partial.to_string()).is_err());
+        }
+        let start = DateTime::parse_from_rfc3339("2026-03-28T12:00:00Z").unwrap();
+        let (min, max) = next_week(start.timestamp_millis()).unwrap();
+        assert_eq!(min, "2026-03-28T12:00:00+00:00");
+        assert_eq!(max, "2026-04-04T12:00:00+00:00");
+    }
 
     #[test]
     fn calendar_is_literal_and_pages_are_bounded() {
