@@ -32,7 +32,7 @@ def access(manifest):
         dict(value=value, scope=scope+suffix, routes=[
             dict(method=m, path="/calendar/v3/calendars") for m in methods])
         for value, suffix, methods in [
-            ("read", "events.readonly", ["GET"]), ("edit", "events", ["GET", "POST", "PATCH"])]]
+            ("read", "events.readonly", ["GET"]), ("edit", "events", ["GET", "POST", "PATCH", "DELETE"])]]
     policy = manifest["execution"]["calendar.events"]
     assert policy["automatic_retry"] is False
     assert set(policy["requires"]) == {"batch", "choices:calendarId", "clock", "expressions", "http", "paged-reads"}

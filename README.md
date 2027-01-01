@@ -1,7 +1,7 @@
 # <img src="icons/calendar.svg" width="36" height="36" alt=""> Google Calendar for Wormation
 
-`calendar.events` lists, creates or updates events on one fixed calendar.
-Version 0.2.0 includes one Calendar credential. Use Wormation 0.78.0
+`calendar.events` lists, creates, updates or deletes events on one fixed calendar.
+Version 0.3.0 adds **Delete event**. Use Wormation 0.78.0 or later
 on the server, workers and editor for the setup below. Activate protocol
 0.3 under **Workers**. No separate Google provider is needed.
 
@@ -18,8 +18,8 @@ on the server, workers and editor for the setup below. Activate protocol
    client registered under **Admin settings → OAuth apps**, or enter the
    client ID and secret directly. Choose **Access** and authorize with Google:
    - **Read only** (default) lists events using `calendar.events.readonly`.
-   - **Read and write** lists, creates and updates events using `calendar.events`.
-     You can use this one credential for all three operations.
+   - **Read and write** lists, creates, updates and deletes events using `calendar.events`.
+     You can use this one credential for all four operations.
    - Both options also request `calendar.calendarlist.readonly` to find calendars.
 4. Enable the optional `choices:calendarId` lookup for the
    calendar picker. Event operations work with manual IDs when it is off.
@@ -76,6 +76,24 @@ ID** to `{{ $json.id }}` and set both new times. Each input row updates
 one event. A recurring event's occurrences can share an `iCalUID` while
 having different `id` values.
 
+### Delete event
+
+1. Use **List events** with a narrow window and leave **Combine events into
+   one item** off. Filter the rows to the intended event and verify the row
+   count before connecting Delete. You can also use the `id` returned by Create.
+2. Select **Delete event**, a **Read and write** account and the same calendar.
+   Enter the Google event `id` or map **Provider event ID** to `{{ $json.id }}`.
+   For one recurring occurrence, use its own `id`. Using `recurringEventId`
+   can delete the **whole series**. `iCalUID` is a different identifier.
+3. Check **Confirm deletion**. This applies to **every incoming row**, including
+   future runs. Changing the operation clears confirmation. Google may notify
+   guests according to its default policy; the node leaves `sendUpdates` unset.
+
+Each successful deletion returns one item, for example
+`{"id":"abc123","deleted":true}`. HTTP 404 and 410 are failures, including
+for repeated IDs. Earlier successful deletions remain in effect if a later
+row fails.
+
 Automatic retry is disabled. After a lost response check Google Calendar
 before resubmitting: the change may already have taken effect.
 
@@ -91,7 +109,20 @@ before resubmitting: the change may already have taken effect.
 | Missing events or a size error | Check the window and page limit. Use smaller windows for large pages, separate rows for large combined results, or fewer inputs per execution. |
 | Invalid event times | Use an exclusive end date for all-day events. For timed events, include an offset on both timestamps and check daylight saving changes in the selected zone. |
 
-## Upgrade from 0.1.x
+## Upgrade to 0.3.0
+
+Review the new `DELETE` permission for **Read and write** on
+`/calendar/v3/calendars`. OAuth scopes, hosts and the calendar picker
+are unchanged from 0.2.0. Approve and enable 0.3.0 separately. Bind a
+credential for the new version in a draft. Existing operations retain their
+0.2.0 outputs. Verify the read-only example before publishing the draft.
+
+Keep the previous version enabled with its accounts and grants for pinned
+flows and queued runs. To roll back, restore and republish the previous
+revision. Restoring a revision cannot undo deletions or other writes.
+Do not replay a run to roll back.
+
+### Additional steps from 0.1.x
 
 List now sends each event downstream separately. Check for downstream writes
 before upgrading. Enable **Combine events into one item** to keep mappings
@@ -100,14 +131,6 @@ still return a single event per successful input. The separate read and
 edit types belong to Google provider 0.1.0. Keep it installed for the old
 pins. Follow Connect above for fresh consent. Access stays fixed after
 creation so a workflow cannot acquire write permissions through an edit.
-
-Keep the previous version enabled with its accounts and grants for pinned
-flows and queued runs. Approve and enable 0.2.0 separately. Select the new
-credential on each upgraded node in a draft.
-Run the read-only smoke flow, check the expressions above and review any
-downstream writes before approving publication. To roll back, restore and
-republish the previous revision.
-Restoring a revision cannot undo writes. Do not replay a run to roll back.
 
 ## Verify
 
@@ -132,7 +155,9 @@ Expect `wormation:node/node@0.3.0` as the component export. Use a fresh
 output path for each pack. The disposable worker routes token exchanges
 and Calendar requests to loopback. The fixture runs the fixed-window
 smoke flow and checks saved drafts, item origins, both access levels, limits
-and failure handling. For upgrade tests set `WORMATION_PREVIOUS_SERVER`
+and failure handling. Add `--previous PATH_TO_0.2.0` to `parity.py` to
+verify a pinned read, reviewed upgrade and restore. For legacy 0.1.1
+upgrade tests set `WORMATION_PREVIOUS_SERVER`
 to a pre-retirement server binary to seed the disposable tenant.
 Add `--previous PATH_TO_0.1.1 --legacy-provider PATH_TO_GOOGLE_0.1.0` to
 verify the published pin, reviewed upgrade and rollback using reads only.

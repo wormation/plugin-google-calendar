@@ -23,6 +23,7 @@ enum Operation {
     List,
     Create,
     Update,
+    Delete,
 }
 
 #[derive(Default, Deserialize)]
@@ -36,6 +37,7 @@ struct Config {
     max_pages: Option<usize>,
     combine_events: bool,
     event_id: String,
+    confirm_delete: bool,
     summary: Option<String>,
     description: Option<String>,
     location: Option<String>,
@@ -80,9 +82,12 @@ impl Config {
                     return Err("enter the event title, start, and end".into());
                 }
             }
-            Operation::Update => {
+            Operation::Update | Operation::Delete => {
                 if cfg.event_id.is_empty() {
                     return Err("enter the provider event ID".into());
+                }
+                if cfg.operation == Operation::Delete && !cfg.confirm_delete {
+                    return Err("confirm deletion for every input item".into());
                 }
             }
         }
@@ -247,6 +252,12 @@ impl GoogleCalendar {
             max_response_bytes: MAX_REPLY_BYTES as u32,
         })
         .map_err(|e| match e.as_str() {
+            "request outside approved OAuth routes" if method == Method::DELETE => {
+                "Delete event requires a Read and write Calendar account".into()
+            }
+            "plugin HTTP request failed" if method == Method::DELETE => {
+                "deletion unconfirmed; check Calendar before resubmitting".into()
+            }
             "plugin HTTP response exceeds requested limit" => {
                 format!("response exceeds {MAX_REPLY_BYTES} bytes")
             }
@@ -258,6 +269,9 @@ impl GoogleCalendar {
         }
         if status == StatusCode::NO_CONTENT && reply.body.is_empty() {
             return Ok(Value::Null);
+        }
+        if method == Method::DELETE {
+            return Err("unexpected delete response; check Calendar before resubmitting".into());
         }
         serde_json::from_slice(&reply.body).map_err(|_| "response is not valid JSON".into())
     }
@@ -343,7 +357,7 @@ impl GoogleCalendar {
 
     fn write(cfg: &Config, scope: &Source) -> Result<Value, String> {
         let mut url = Self::events(&cfg.calendar_id);
-        let method = if cfg.operation == Operation::Update {
+        let method = if matches!(cfg.operation, Operation::Update | Operation::Delete) {
             let event_id = render("eventId", &cfg.event_id, scope)?;
             if !valid_id(&event_id, 1024) {
                 return Err("enter a valid provider event ID".into());
@@ -351,6 +365,10 @@ impl GoogleCalendar {
             url.path_segments_mut()
                 .expect("fixed HTTP endpoint")
                 .push(&event_id);
+            if cfg.operation == Operation::Delete {
+                Self::request(Method::DELETE, url, None)?;
+                return Ok(json!({"id":event_id,"deleted":true}));
+            }
             Method::PATCH
         } else {
             Method::POST
@@ -378,6 +396,10 @@ fn http_error(status: StatusCode, method: &Method, body: &[u8]) -> String {
         _ if quota => "rate limit reached; wait and check the Calendar API quota",
         StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
             "check the calendar, event ID, and permissions"
+        }
+        StatusCode::GONE if method == Method::DELETE => "the event may already be deleted",
+        s if s.is_server_error() && method == Method::DELETE => {
+            "service unavailable; check Calendar before resubmitting the deletion"
         }
         s if s.is_server_error() && method != Method::GET => {
             "service unavailable; check whether the change was saved before resubmitting"
@@ -439,7 +461,7 @@ fn charge(value: &Value) -> Result<(), NodeError> {
 
 impl api::exports::wormation::node::node::Guest for GoogleCalendar {
     fn descriptors() -> Vec<Descriptor> {
-        vec![Descriptor{kind:KIND.into(),display_name:"Google Calendar".into(),category:"Integrations".into(),description:"List, create, or update events on one Google Calendar.".into(),
+        vec![Descriptor{kind:KIND.into(),display_name:"Google Calendar".into(),category:"Integrations".into(),description:"List, create, update or delete events on one Google Calendar.".into(),
         icon:"plugin:calendar".into(),inputs:vec!["main".into()],outputs:vec!["main".into()],dynamic_outputs:false,automatic_retry:false,
         requires:vec![Capability::Batch,Capability::Http,Capability::Expressions,Capability::Clock],
         config_schema:json!({"pagedReads":true,"lookups":{"calendarId":{
@@ -449,14 +471,15 @@ impl api::exports::wormation::node::node::Guest for GoogleCalendar {
             "items":"/items","label":["/summaryOverride","/summary"],"value":"/id","detail":"/accessRole"
         }},"fields":[
                 {"name":"calendarId","label":"Calendar","type":"string","runtimeExpression":false,"required":true,"placeholder":"primary","description":"Search by calendar name or enter primary or a full calendar ID. For group calendars, include the @group.calendar.google.com suffix."},
-                {"name":"operation","label":"Operation","type":"select","default":"list","runtimeExpression":false,"description":"Create and Update need Read and write access and permission to edit this calendar. Each input item makes one change.",
-                 "options":[{"value":"list","label":"List events"},{"value":"create","label":"Create event"},{"value":"update","label":"Update event"}]},
+                {"name":"operation","label":"Operation","type":"select","default":"list","runtimeExpression":false,"description":"Create, Update and Delete need Read and write access and permission to edit this calendar. Each input item makes one change.",
+                 "options":[{"value":"list","label":"List events"},{"value":"create","label":"Create event"},{"value":"update","label":"Update event"},{"value":"delete","label":"Delete event"}]},
                 {"name":"timeMin","label":"Window start (RFC 3339)","type":"string","expression":true,"showIf":{"operation":["list"]},"placeholder":"Now","description":"Leave both dates blank for the next 7 days, or enter both timestamps with UTC offsets."},
                 {"name":"timeMax","label":"Window end (RFC 3339)","type":"string","expression":true,"showIf":{"operation":["list"]},"placeholder":"7 days from now","description":"Events starting at or after this time are excluded. Example: 2027-01-08T00:00:00Z."},
                 {"name":"maxPages","label":"Maximum pages (1–10)","type":"number","default":5,"runtimeExpression":false,"showIf":{"operation":["list"]},"description":"Each page holds up to 100 events. Use a fixed window and combine events to get a continuation token at the limit."},
                 {"name":"pageToken","label":"Page token (optional)","type":"string","expression":true,"showIf":{"operation":["list"]},"description":"To resume a search, enter the same fixed start and end as the original request."},
                 {"name":"combineEvents","label":"Combine events into one item","type":"boolean","widget":"checkbox","default":false,"runtimeExpression":false,"showIf":{"operation":["list"]},"description":"By default each event is a separate row. Enable to return an events array, nextPageToken and timeZone even when there are no events."},
-                {"name":"eventId","label":"Provider event ID","type":"string","expression":true,"showIf":{"operation":["update"]},"description":"Map id from List or Create on the same calendar. Each matching input updates an event. Google uses a separate iCalUID.","placeholder":"{{ $json.id }}"},
+                {"name":"eventId","label":"Provider event ID","type":"string","expression":true,"showIf":{"operation":["update","delete"]},"description":"Map id from List or Create on the same calendar. For one occurrence use its id. A recurringEventId targets the entire series. Google uses a separate iCalUID.","placeholder":"{{ $json.id }}"},
+                {"name":"confirmDelete","label":"Confirm deletion","type":"boolean","widget":"checkbox","default":false,"runtimeExpression":false,"confirmationFor":"operation","showIf":{"operation":["delete"]},"description":"Delete one event per input row. Filter List results and check the row count first. A series ID can delete all occurrences. Google may notify guests."},
                 {"name":"summary","label":"Title","type":"string","expression":true,"showIf":{"operation":["create","update"]},"description":"Required for Create. For Update, supply at least one change and omit unchanged fields. Maximum 1,024 bytes."},
                 {"name":"description","label":"Description","type":"text","expression":true,"showIf":{"operation":["create","update"]},"description":"Up to 8,192 bytes. An explicit empty string clears the description on Update."},
                 {"name":"location","label":"Location","type":"string","expression":true,"showIf":{"operation":["create","update"]},"description":"Up to 1,024 bytes. An explicit empty string clears the location on Update."},
@@ -533,6 +556,8 @@ mod tests {
             (429, Method::POST, "rate limit"),
             (503, Method::GET, "try the read again later"),
             (503, Method::PATCH, "check whether the change was saved"),
+            (503, Method::DELETE, "check Calendar before resubmitting"),
+            (410, Method::DELETE, "already be deleted"),
         ] {
             let message = http_error(StatusCode::from_u16(status).unwrap(), &method, body);
             assert!(message.contains(expected) && message.contains(&status.to_string()));
@@ -562,6 +587,72 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn delete_requires_static_confirmation_and_provider_id() {
+        let mut cfg =
+            json!({"operation":"delete","calendarId":"primary","eventId":"{{ $json.id }}"});
+        assert!(Config::parse(&cfg.to_string()).is_err());
+        for value in [
+            json!(false),
+            json!("true"),
+            json!("{{ $json.ok }}"),
+            json!(1),
+            Value::Null,
+        ] {
+            cfg["confirmDelete"] = value;
+            assert!(Config::parse(&cfg.to_string()).is_err());
+        }
+        cfg["confirmDelete"] = json!(true);
+        assert!(Config::parse(&cfg.to_string()).is_ok());
+        cfg["eventId"] = json!("");
+        assert!(Config::parse(&cfg.to_string()).is_err());
+        cfg.as_object_mut().unwrap().remove("eventId");
+        assert!(Config::parse(&cfg.to_string()).is_err());
+        assert!(valid_id(&"a".repeat(1024), 1024));
+        assert!(!valid_id(&"a".repeat(1025), 1024));
+        assert!(valid_id("abc_20270301T103000Z", 1024));
+        for id in ["", ".", "..", "a/b", "a%2fb", "a?sendUpdates=all", "a b"] {
+            assert!(!valid_id(id, 1024));
+        }
+    }
+
+    #[test]
+    fn delete_form_only_exposes_target_and_confirmation() {
+        use api::exports::wormation::node::node::Guest;
+        let descriptor = GoogleCalendar::descriptors().pop().unwrap();
+        let schema: Value = serde_json::from_str(&descriptor.config_schema).unwrap();
+        let fields = schema["fields"].as_array().unwrap();
+        let visible: Vec<_> = fields
+            .iter()
+            .filter(|f| {
+                f["showIf"]["operation"]
+                    .as_array()
+                    .is_none_or(|ops| ops.iter().any(|op| op == "delete"))
+            })
+            .collect();
+        let [calendar, operation, event, confirm] = visible.as_slice() else {
+            panic!("unexpected Delete fields: {visible:?}");
+        };
+        assert_eq!(calendar["name"], "calendarId");
+        assert_eq!(calendar["runtimeExpression"], false);
+        assert_eq!(operation["default"], "list");
+        assert!(
+            operation["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op["value"] == "delete")
+        );
+        assert_eq!(event["name"], "eventId");
+        assert_eq!(event["expression"], true);
+        assert_eq!(confirm["name"], "confirmDelete");
+        assert_eq!(confirm["showIf"], json!({"operation":["delete"]}));
+        assert_eq!(confirm["widget"], "checkbox");
+        assert_eq!(confirm["default"], false);
+        assert_eq!(confirm["runtimeExpression"], false);
+        assert_eq!(confirm["confirmationFor"], "operation");
     }
 
     #[test]

@@ -7,7 +7,7 @@
       "name": "Google Calendar · list events",
       "credentials": [
         {
-          "type": "plugin:c7ebf208540671ec524da92043a014966ec84c1581ada363a71f5cb06fff8e7b",
+          "type": "plugin:8eb36b394f510156fe8c3db05ac398c80d70dcb878021dbfe346a37a8ee59316",
           "name": "Calendar read"
         }
       ],
@@ -35,7 +35,7 @@
           },
           {
             "id": "read",
-            "type": "tenantpkg.google-calendar.calendar.events@0.2.0:2c77c7fc64a59b6c206bc3a9c7106f0bae659405ac706794b0764687be505a84",
+            "type": "tenantpkg.google-calendar.calendar.events@0.3.0:7f36a197641f0d350ebc531cbfe7d9ef906e3662563114eff5925325140c6ce2",
             "position": {
               "x": 270,
               "y": 0

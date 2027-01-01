@@ -25,6 +25,8 @@ CONFIG = dict(BASE, calendarId="team#work@example.com", operation="list", maxPag
 CREATE = dict(operation="create", calendarId="primary", summary="{{ $json.title }}",
               start="{{ $json.start }}", end="{{ $json.end }}", timeZone="Europe/Berlin")
 UPDATE = dict(operation="update", calendarId="primary", eventId="{{ $json.event }}", location="")
+DELETE = dict(operation="delete", calendarId="primary", eventId="{{ $json.event }}", confirmDelete=True)
+OCCURRENCE = dict(id="abc_20260329T003000Z", recurringEventId="abc", iCalUID="abc@example.org")
 DEFAULT_BUNDLE = Path("target/google-calendar.wormation-plugin")
 EMPTY = dict(events=[], nextPageToken=None, timeZone=None)
 EVENTS = [
@@ -200,6 +202,42 @@ def check_event_mapping(call, kind, account, calls):
     print("List → Update used the event ID and preserved omitted fields", flush=True)
 
 
+def check_delete(call, kind, account, calls):
+    """Map one occurrence from a group calendar and verify per-input results."""
+    flow = call("FlowService/CreateFlow", name="Cancel one occurrence")["flow"]
+    start, = flow["nodes"]
+    read = dict(BASE, calendarId=GROUP, credential=account)
+    delete = dict(DELETE, calendarId=GROUP, credential=account, eventId="{{ $json.id }}")
+    flow.update(nodes=[start, dict(id="list", type=kind, configJson=json.dumps(read)),
+                       dict(id="cancel", type=kind, configJson=json.dumps(delete))],
+                edges=[{"from": start["id"], "to": "list"}, {"from": "list", "to": "cancel"}])
+    calls.clear()
+    result = execute(call, save_and_reopen(call, flow), [{}])
+    assert result("cancel") == [dict(id=OCCURRENCE["id"], deleted=True)]
+    assert len(calls) == 2 and calls[0][0] == "GET"
+    assert urlsplit(calls[0][1]).path == f"/calendar/v3/calendars/{GROUP}/events"
+    assert calls[1] == ("DELETE", f"/calendar/v3/calendars/{GROUP}/events/{OCCURRENCE['id']}", None)
+
+    items = [dict(title=f"Input {i}", event=f"abc_{i}") for i in range(19)]
+    items[16]["event"] = "../bad"
+    items[17]["event"] = items[0]["event"]  # Google reports this repeated deletion as gone.
+    expected = items[:16] + items[18:]
+    calls.clear()
+    data = execute(call, downstream(call, kind, DELETE, account, collect=True), items)
+    assert data("calendar") == [dict(id=row["event"], deleted=True) for row in expected]
+    assert data("out") == [dict(event=row["event"], source=row["title"]) for row in expected]
+    invalid, gone = data("calendar", "error")
+    assert invalid["item"] == items[16] and "valid provider event ID" in invalid["error"]
+    assert gone["item"] == items[17] and "HTTP 410" in gone["error"]
+    assert calls == [("DELETE", f"/calendar/v3/calendars/primary/events/{row['event']}", None)
+                     for row in items[:16] + items[17:]]
+    calls.clear()
+    stopped = api.run(call, kind, dict(DELETE, credential=account), items)
+    assert stopped["status"] == "failed" and "valid provider event ID" in stopped["error"]
+    assert len(calls) == 16
+    print("List → Delete targeted one occurrence; receipts, origins, repeated ID and stop passed", flush=True)
+
+
 def upgrade(call, pinned, kind, account, calls):
     flow = call("FlowService/GetFlow", id=pinned["id"])["flow"]
     assert flow["nodes"] == pinned["nodes"] and flow["draftVersion"] == pinned["draftVersion"]
@@ -281,11 +319,22 @@ def check(args):
         assert headers["Accept"] == "application/json"
         assert url.path.startswith("/calendar/v3/calendars/")
         query = parse_qs(url.query)
-        assert "iCalUID" in query["fields"][0]
-        if mode in ("quota", "forbidden", "limited", "outage", "missing"):
-            status = dict(quota=403, forbidden=403, limited=429, outage=503, missing=404)[mode]
+        if method == "DELETE":
+            assert not raw and "Content-Type" not in headers and not url.query
+        else:
+            assert "iCalUID" in query["fields"][0]
+        if mode in ("quota", "forbidden", "limited", "outage", "missing", "gone", "expired"):
+            status = dict(quota=403, forbidden=403, limited=429, outage=503, missing=404, gone=410, expired=401)[mode]
             reason = "userRateLimitExceeded" if mode == "quota" else mode
-            return status, {"error": {"message": "sentinel", "errors": [{"reason": reason}]}}
+            return status, {"error": {"message": "sentinel access-read abc_123", "errors": [{"reason": reason}]}}
+        if method == "DELETE":
+            if mode == "lost":
+                return None, None
+            if mode == "unexpected":
+                return 200, None
+            if calls[-1] in calls[:-1]:
+                return 410, {"error": {"message": "sentinel"}}
+            return 204, b""
         if method != "GET":
             assert headers["Content-Type"] == "application/json"
             if mode == "lost":
@@ -328,14 +377,14 @@ def check(args):
             return 200, {}
         if mode == "map-event":
             return 200, dict(items=[dict(CREATED, iCalUID="series@example.org")])
+        if mode == "map-delete":
+            return 200, dict(items=[OCCURRENCE])
         if mode == "origins":
             return 200, {"items": EVENTS[:(n - 1) % 3]}
         if mode in ("pages", "cursor"):
             assert token == [ITEM["cursor"], "next+/="][n-1]
             return 200, dict(items=[EVENTS[n-1]], nextPageToken="next+/=" if n == 1 else "continue+/=",
                              timeZone="Europe/Berlin" if n == 1 else "UTC")
-        if mode == "expired":
-            return 401, {"message":"access-read"}
         if mode == "repeat":
             return 200, {"nextPageToken": token}
         if mode == "bad-id":
@@ -362,8 +411,9 @@ def check(args):
             return 200, dict(items=[dict(id="vid")]*101)
         raise AssertionError(f"unexpected GET in {mode}")
 
-    with api.tenant(respond, upgrade=bool(args.previous)) as call:
-        if args.previous:
+    legacy_provider = args.previous and json.loads(args.previous.read_bytes())["manifest"]["version"] == "0.1.1"
+    with api.tenant(respond, upgrade=bool(legacy_provider)) as call:
+        if legacy_provider:
             provider = api.install(call, args.legacy_provider)
             read, = [r["id"] for r in provider["credentialRequests"] if READ in r["strategy"]]
             consent.activate(call, provider, [read], hosts=HOSTS)
@@ -373,9 +423,18 @@ def check(args):
             oauth.authorize(call, legacy, "read", AUTH, READ)
             consent.link(call, previous, legacy, hosts=HOSTS)
             saved = downstream(call, previous["kinds"][0], CONFIG, legacy)
+        elif args.previous:
+            old_kind, old_activation = install_calendar(call, args.previous)
+            assert old_activation["version"] == "0.2.0"
+            legacy = call("CredentialService/CreateCredential", type=old_activation["approvedTypes"][0],
+                          name="Calendar 0.2.0", fields=dict(client_id="fixture", client_secret="sentinel"))["credential"]["id"]
+            oauth.authorize(call, legacy, "read", AUTH, READ+" "+LIST)
+            saved = downstream(call, old_kind, dict(CONFIG, combineEvents=True), legacy)
+        if args.previous:
             call("VersionService/PublishFlow", flowId=saved["id"], expectedDraftVersion=saved["draftVersion"],
-                 expectedPublishedVersion=saved.get("publishedVersion", "0"))
+                  expectedPublishedVersion=saved.get("publishedVersion", "0"))
             pinned = call("FlowService/GetFlow", id=saved["id"])["flow"]
+        if legacy_provider:
             call.upgrade()
             check_retirement(call, provider, previous, legacy)
             oauth.authorize(call, legacy, "read", AUTH, READ)
@@ -414,6 +473,14 @@ def check(args):
         for config in [CREATE, UPDATE]:
             denied(call, kind, dict(config, credential=accounts[READ]))
             deny_retry(call, kind, dict(config, credential=accounts[EDIT]))
+        read_only = api.run(call, kind, dict(DELETE, credential=accounts[READ]), [ITEM])
+        assert read_only["status"] == "failed" and "Read and write" in read_only["error"], read_only.get("error")
+        deny_retry(call, kind, dict(DELETE, credential=accounts[EDIT]))
+        unconfirmed = dict(DELETE, credential=accounts[EDIT])
+        del unconfirmed["confirmDelete"]
+        denied(call, kind, unconfirmed)
+        for flag in [False, "true", "{{ true }}"]:
+            denied(call, kind, dict(unconfirmed, confirmDelete=flag))
         assert not calls
         smoke = {"format":1, "variables":{}, "flows":[{
             "key":"1f6cfbaa-4e31-42b6-a366-9c2ee9c923ab", "name":"Google Calendar · list events",
@@ -482,7 +549,18 @@ def check(args):
         print("Reopened List/Create/Update drafts: exact outputs, expressions and origins passed", flush=True)
         mode = "map-event"
         check_event_mapping(call, kind, accounts[EDIT], calls)
+        mode = "map-delete"
+        check_delete(call, kind, accounts[EDIT], calls)
         for mode, config, count, error in [
+            ("delete", dict(DELETE, eventId="literal", start="invalid", timeMin="ignored"), 1, None),
+            ("delete", dict(DELETE, eventId=""), 0, "provider event ID"),
+            ("delete", dict(DELETE, eventId=" "), 0, "valid provider event ID"),
+            ("delete", dict(DELETE, eventId="a%2fb"), 0, "valid provider event ID"),
+            ("expired", DELETE, 1, "HTTP 401"), ("forbidden", DELETE, 1, "permissions"),
+            ("missing", DELETE, 1, "HTTP 404"), ("gone", DELETE, 1, "HTTP 410"),
+            ("quota", DELETE, 1, "Calendar API quota"), ("limited", DELETE, 1, "rate limit"),
+            ("outage", DELETE, 1, "check Calendar"), ("lost", DELETE, 1, "check Calendar"),
+            ("unexpected", DELETE, 1, "unexpected delete response"),
             ("partial", dict(BASE,timeMax=""), 0, "set both Window start and Window end"),
             ("partial", dict(BASE,timeMin=""), 0, "set both Window start and Window end"),
             ("rolling-token", dict(calendarId=GROUP,pageToken="continue"), 0, "original page token"),
@@ -515,7 +593,11 @@ def check(args):
                     mode, scope, len(calls), result.get("error"))
                 if error:
                     assert error in result.get("error",""), (mode,scope,result.get("error"))
+                    assert ITEM["event"] not in result["error"]
                 pair.append((calls.copy(), json.loads(result.get("itemsJson") or "[]")))
+            if mode == "delete" and not error:
+                assert pair[0] == ([("DELETE", "/calendar/v3/calendars/primary/events/literal", None)],
+                                   [dict(id="literal", deleted=True)])
             if len(pair) == 2:
                 assert pair[0] == pair[1], mode
             if mode == "empty":
@@ -554,8 +636,10 @@ def check(args):
         api.check_second_version(call, args.bundle, activation, flow_id)
         def withdraw():
             call("PluginService/SetPluginActivation", **dict(activation, approvedTypes=[], operations=[]))
-        result = api.resume_snapshot(call, kind, dict(BASE,credential=accounts[READ]), [{}], before_resume=withdraw)
-        assert result["status"] == "failed" and not calls
+        for config, scope in [(DELETE, EDIT), (BASE, READ)]:
+            call("PluginService/SetPluginActivation", **dict(activation, operations=[]))
+            result = api.resume_snapshot(call, kind, dict(config,credential=accounts[scope]), [ITEM], before_resume=withdraw)
+            assert result["status"] == "failed" and not calls
         second = call("TeamService/CreateTenant", name="Second", slug="second")["tenantId"]
         call("TeamService/SwitchTenant", tenantId=second)
         assert not call("PluginService/ListPlugins").get("plugins")
@@ -574,7 +658,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wormation", type=Path, default=Path("../../wormation"))
     parser.add_argument("--bundle", type=Path, default=DEFAULT_BUNDLE)
-    parser.add_argument("--previous", type=Path, help="published 0.1.1 provider-based bundle")
+    parser.add_argument("--previous", type=Path, help="published 0.2.0 or legacy 0.1.1 bundle")
     parser.add_argument("--legacy-provider", type=Path, default=Path("../credential-provider-google/google.wormation-plugin"))
     parser.add_argument("--marketplace", action="store_true")
     parser.add_argument("--export-smoke",type=Path)
